@@ -646,9 +646,9 @@ can be revisited if nodejs-mobile, NSH or unkernel change.
 | R8 | NSH native WebSocket and Android's cleartext policy | works on Android 8.1, where the policy does not apply; unverified on Android 9+ | M2; Unix socket fallback |
 | R9 | Does NSH write to stdout/stderr (affected by our `dup2`)? | verified: NSH logs to logcat (tag `nsh`) and still appears | M0 |
 | R10 | `worker_threads` / SMP under nodejs-mobile | unverified | After M1, optional |
-| R11 | Is `/proc/sysrq-trigger` available in unkernel to induce a guest panic? | unverified | M1 |
+| R11 | Is `/proc/sysrq-trigger` available in unkernel to induce a guest panic? | verified: `echo c > /proc/sysrq-trigger` → `exited {kind:"panic"}` | — |
 | R13 | 32-bit app processes cannot allocate a 384 MiB wasm memory (address space) | verified on the reference device | Guest memory steps down to 256 MiB; record the limit per device |
-| R12 | CPU-bound guest work on the reference device is slow: `seq 100000 \| sort -r` took 66 s (section 15.2). Whether kwemu's JIT tier is active on 32-bit V8 is not yet known | measured outside the APK | M1: read `vm.stats()` JIT counters; record, not a gate unless O3 says so |
+| R12 | CPU-bound guest work on the reference device is slow: `seq 100000 \| sort -r` took 66 s (section 15.2). The JIT tier is active on 32-bit V8 (85 blocks compiled, none failed); the device is roughly 30 times slower than the macOS arm64 host | measured inside the APK (`docs/milestones/m0-m1.md`) | Record; not a gate unless O3 says so |
 
 ### 13.2 Owner items
 
