@@ -25,6 +25,9 @@ const send = (msg: object) => {
 // or reattaches to the one Node kept.
 function ensureSession(existing?: { id: number }[]) {
   if (!vmReady || !size || opening) return;
+  // The UI can be mounted again while Node keeps running (the activity was
+  // recreated): take over the session Node kept instead of opening another.
+  if (sessionId === undefined && existing?.length) sessionId = existing[0].id;
   if (sessionId !== undefined && existing?.some((s) => s.id === sessionId)) {
     term?.reset();
     send({ t: "attach", rid: ++rid, id: sessionId });
@@ -61,6 +64,10 @@ function onMessage(msg: any) {
       opening = false;
       sessionId = msg.id;
       status.set("Guest ready");
+      term?.focus();
+      break;
+    case "attached":
+      status.set("Guest ready (session restored)");
       term?.focus();
       break;
     case "out":
