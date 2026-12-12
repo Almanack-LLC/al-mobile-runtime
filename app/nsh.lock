@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "node-host",
+      "version": "0.1.0",
+      "path": "ext/node-host",
+      "module": "node-host"
+    }
+  ]
+}
