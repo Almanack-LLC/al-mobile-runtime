@@ -1,0 +1,8 @@
+vendor/
+build/
+node-project/node_modules/
+node-project/distro/
+app/ext/node-host/android/*.aar
+app/ext/node-host/target/
+.DS_Store
+app/target/
