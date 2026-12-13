@@ -1,0 +1,18 @@
+{
+  "name": "AL Mobile Runtime",
+  "id": "com.almanack.almobileruntime",
+  "version": "0.0.1",
+  "build": 1,
+  "dependencies": {
+    "node-host": {
+      "path": "ext/node-host",
+      "features": ["debug-stdio"]
+    }
+  },
+  "capabilities": {
+    "network": {
+      "http": [{ "host": "127.0.0.1", "methods": ["GET"], "schemes": ["ws"] }]
+    }
+  },
+  "android": { "allowBackup": false }
+}
