@@ -67,14 +67,14 @@ try {
 }
 const jwt = `${header}.${payload}.${sig}`;
 
-const apiBase = (process.env.GH_APP_API_BASE || "https://api.github.com").replace(/\/+$/, "");
 const timeoutMs = Number(process.env.GH_APP_TIMEOUT_MS || "15000");
 
 (async () => {
   const res = await fetch(
-    `${apiBase}/app/installations/${installId}/access_tokens`,
+    `https://api.github.com/app/installations/${installId}/access_tokens`,
     {
       method: "POST",
+      redirect: "error",
       signal: AbortSignal.timeout(Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 15000),
       headers: {
         Authorization: `Bearer ${jwt}`,
@@ -94,19 +94,24 @@ const timeoutMs = Number(process.env.GH_APP_TIMEOUT_MS || "15000");
     }
   );
   const raw = await res.text();
+  if (!res.ok) {
+    console.error(`error: failed to mint installation token (status ${res.status}: http_error)`);
+    process.exit(1);
+  }
   let data = null;
   try {
     data = JSON.parse(raw);
   } catch {
-    data = null;
+    console.error(`error: failed to mint installation token (status ${res.status}: invalid_json)`);
+    process.exit(1);
   }
-  if (!res.ok || !data || typeof data.token !== "string" || data.token.length === 0) {
-    const msg = data && data.message ? data.message : raw.slice(0, 160).replace(/\s+/g, " ").trim() || "empty response";
-    console.error(`error: failed to mint installation token (${res.status}): ${msg}`);
+  const token = data && typeof data.token === "string" ? data.token : "";
+  if (!token || /[\s\x00-\x1f\x7f]/.test(token)) {
+    console.error(`error: failed to mint installation token (status ${res.status}: invalid_token)`);
     process.exit(1);
   }
 
-  const childEnv = { ...process.env, GH_TOKEN: data.token };
+  const childEnv = { ...process.env, GH_TOKEN: token };
   delete childEnv.GITHUB_TOKEN;
   const child = spawnSync("gh", ghArgs, { stdio: "inherit", env: childEnv });
   if (child.error) {
@@ -115,8 +120,8 @@ const timeoutMs = Number(process.env.GH_APP_TIMEOUT_MS || "15000");
   }
   process.exit(child.status ?? 1);
 })().catch((err) => {
-  const reason = err && err.name === "TimeoutError" ? "request timed out" : (err && err.message) || String(err);
-  console.error(`error: failed to mint installation token: ${reason}`);
+  const category = err && err.name === "TimeoutError" ? "timeout" : "network_error";
+  console.error(`error: failed to mint installation token (${category})`);
   process.exit(1);
 });
 NODE
