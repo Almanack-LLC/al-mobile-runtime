@@ -34,3 +34,11 @@ truth for the design, the pinned versions and the open risks.
 - **M1 is a go/no-go gate.** If unkernel cannot boot and run the pinned
   Alpine on the embedded Node, the project is abandoned. Do not build a
   fallback host (WebView or otherwise); record what failed instead.
+- **Branches.** `main` is the only long-lived branch and is protected.
+  Work on a short-lived branch from `main` (`feat/…`, `fix/…`, `docs/…`)
+  and merge it through a pull request; never commit to `main` directly. A
+  pull request that builds on one not merged yet targets that branch and
+  is retargeted to `main` once it merges. Releases are tags on `main`
+  (`vX.Y.Z`, one per milestone release) with a GitHub Release carrying the
+  APK and the milestone record. A `release/X.Y` branch is created from a
+  tag only when a released version needs fixes of its own.
