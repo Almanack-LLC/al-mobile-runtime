@@ -20,19 +20,26 @@ jobs:
       ABI: armeabi-v7a
       NSH_VERSION: v0.9.0
       ANDROID_NDK_VERSION: 27.3.13750724
-      CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
-      OUT: ${{ runner.temp }}/out
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Configure runner temp paths
+        run: |
+          echo "CARGO_TARGET_DIR=${RUNNER_TEMP}/cargo-target" >> "$GITHUB_ENV"
+          echo "OUT=${RUNNER_TEMP}/out" >> "$GITHUB_ENV"
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
       - name: Setup Rust toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain && rustc --version
+        run: rustup toolchain install && rustc --version
 
       - name: Setup Java & Node via mise
         uses: jdx/mise-action@v2
         with:
+          version: 2026.10.5
           install_args: --yes
 
       - name: Install NSH CLI (${{ env.NSH_VERSION }})
@@ -40,16 +47,21 @@ jobs:
           curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="${NSH_VERSION}" sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
+      - name: Cache Android NDK r27d
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.ANDROID_NDK_HOME }}
+          key: android-ndk-${{ runner.os }}-${{ env.ANDROID_NDK_VERSION }}
+
       - name: Install Android SDK & NDK r27d
         run: |
-          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
-          yes | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-          "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
-            "platforms;android-35" \
-            "build-tools;35.0.1" \
-            "ndk;${ANDROID_NDK_VERSION}"
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          PKGS=("platforms;android-35" "build-tools;35.0.1")
+          if [ "${{ steps.ndk-cache.outputs.cache-hit }}" != "true" ]; then
+            PKGS+=("ndk;${ANDROID_NDK_VERSION}")
+          fi
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "${PKGS[@]}"
 
       - name: Cache vendor downloads
         uses: actions/cache@v4

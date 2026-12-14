@@ -59,6 +59,11 @@ verify() { # file expected
 # checkout may sit on failed with truncated .rlib files.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/al-mobile-runtime/target}"
 
-# Keep mise/mr-boxington cargo caching enabled; pass -march=armv7-a explicitly
+# Keep mise/mr-boxington cargo caching enabled by default; pass -march=armv7-a
 # so cc-rs compiles ring's ARMv7 assembly even when CC is wrapped by a cache shim.
+# Set AL_BYPASS_MISE_WRAPPERS=1 to strip /mise/command-wrappers/ if needed.
 export CFLAGS_armv7_linux_androideabi="${CFLAGS_armv7_linux_androideabi:--march=armv7-a}"
+if [ "${AL_BYPASS_MISE_WRAPPERS:-0}" = "1" ]; then
+  PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '/mise/command-wrappers/' | paste -sd: -)"
+  export PATH
+fi

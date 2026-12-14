@@ -1,8 +1,8 @@
 # Rust 1.99.1 and Android targets are pinned in rust-toolchain.toml (keeping
 # user-level mise rust wrappers such as mr-boxington intact).
 [tools]
-java = "temurin-17"
-node = "24"
+java = "temurin-17.0.21.1+2"
+node = "24.24.0"
 
 [tasks.check-env]
 description = "Verify pinned Android/NSH/Rust/JDK toolchain"
