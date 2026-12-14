@@ -291,9 +291,10 @@ test("session lifecycle, validation, client replacement, and ring replay on atta
 	}
 });
 
-test("multibyte live output and attach replay stay within maxFrame UTF-8 bytes without splitting surrogates", async () => {
+test("multibyte live output, ring eviction, and attach replay stay within maxFrame UTF-8 bytes without lone surrogates", async () => {
 	const maxFrame = 256;
-	const h = await setupHarness({ maxFrame, ringChars: 2048 });
+	// Odd ringChars so slicing across repeating 2-code-unit emoji forces a surrogate-pair cut
+	const h = await setupHarness({ maxFrame, ringChars: 31 });
 	try {
 		const c1 = await h.connect();
 		c1.send({ t: "auth", token: h.token });
@@ -302,19 +303,20 @@ test("multibyte live output and attach replay stay within maxFrame UTF-8 bytes w
 		c1.send({ t: "open", rid: 1, cols: 80, rows: 24 });
 		await c1.nextOfType("opened");
 
-		// 4-byte emoji + CJK + JSON-escaped control chars
-		const payload = "你好🚀\x1b[31m世界\n".repeat(40);
+		// 4-byte emoji + CJK + JSON-escaped control chars, larger than both maxFrame and ringChars
+		const payload = "🚀".repeat(25) + "你好\x1b[31m世界\n";
 		h.vm.ptys[0].push(payload);
 		let live = "";
 		while (live.length < payload.length) {
 			const msg = await c1.nextOfType("out");
 			const encodedBytes = Buffer.byteLength(JSON.stringify(msg), "utf8");
 			assert.ok(encodedBytes <= maxFrame, `live frame ${encodedBytes} > ${maxFrame}`);
+			assert.ok(msg.d.isWellFormed(), "live chunk split a surrogate pair");
 			live += msg.d;
 		}
 		assert.equal(live, payload);
 
-		// Reattach from second client: replay must also respect maxFrame per frame
+		// Reattach from second client: ring overflowed, replay must be well-formed and <= maxFrame
 		const c2 = await h.connect();
 		c2.send({ t: "auth", token: h.token });
 		await c2.nextOfType("diag");
@@ -328,10 +330,40 @@ test("multibyte live output and attach replay stay within maxFrame UTF-8 bytes w
 			assert.equal(msg.t, "out");
 			const encodedBytes = Buffer.byteLength(JSON.stringify(msg), "utf8");
 			assert.ok(encodedBytes <= maxFrame, `replay frame ${encodedBytes} > ${maxFrame}`);
+			assert.ok(msg.d.isWellFormed(), "replay chunk split a surrogate pair");
 			replayed += msg.d;
 		}
-		assert.equal(replayed, payload);
+		assert.ok(replayed.length > 0 && replayed.length <= 31);
+		assert.ok(replayed.isWellFormed(), "replayed ring has lone surrogate");
+		assert.ok(payload.endsWith(replayed));
 		await c2.close();
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test("reconnect diag frame stays within maxFrame UTF-8 bytes even with escaped multibyte check history", async () => {
+	const maxFrame = 512;
+	const h = await setupHarness({
+		maxFrame,
+		bootVm: async (_label, { check }) => {
+			for (let i = 0; i < 40; i++) {
+				check(`step-${i}`, true, `你好\x1b\u0000🚀${i}`.repeat(6), i);
+			}
+			return makeFakeVm();
+		},
+	});
+	try {
+		const c = await h.connect();
+		c.send({ t: "auth", token: h.token });
+		const hello = await c.next();
+		assert.equal(hello.t, "hello");
+		const diag = await c.next();
+		assert.equal(diag.t, "diag");
+		const encodedBytes = Buffer.byteLength(JSON.stringify(diag), "utf8");
+		assert.ok(encodedBytes <= maxFrame, `diag frame ${encodedBytes} > ${maxFrame}`);
+		assert.ok(diag.checks.length < 40, "expected oldest checks to be trimmed to fit maxFrame");
+		await c.close();
 	} finally {
 		await h.cleanup();
 	}

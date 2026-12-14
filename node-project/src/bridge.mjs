@@ -49,6 +49,15 @@ export function createBridge({
 		vm: bridge.fatal ? { state: "fatal" } : state.vmState,
 		sessions: [...sessions.values()].map((s) => ({ id: s.id, cols: s.cols, rows: s.rows })),
 	});
+	const diagFrame = () => {
+		let checks = state.checks.slice();
+		let frame = { t: "diag", diag: state.diag, checks };
+		while (checks.length > 0 && Buffer.byteLength(JSON.stringify(frame), "utf8") > maxFrame) {
+			checks = checks.slice(1);
+			frame = { t: "diag", diag: state.diag, checks };
+		}
+		return frame;
+	};
 	const check = (name, ok, detail, ms) => {
 		const c = { name, ok, detail, ms };
 		state.checks.push(c);
@@ -132,7 +141,12 @@ export function createBridge({
 				console.log(`[node-host] echo ${Date.now() - s.inAt} ms`);
 				s.inAt = 0;
 			}
-			s.ring = (s.ring + text).slice(-ringChars);
+			let nextRing = (s.ring + text).slice(-ringChars);
+			// Drop an orphaned UTF-16 low surrogate if eviction cut through a surrogate pair
+			if (nextRing.length > 0 && nextRing.charCodeAt(0) >= 0xdc00 && nextRing.charCodeAt(0) <= 0xdfff) {
+				nextRing = nextRing.slice(1);
+			}
+			s.ring = nextRing;
 			sendOut(s.id, text);
 		};
 		for (;;) {
@@ -239,7 +253,7 @@ export function createBridge({
 					socket.end();
 					return false;
 				}
-				writeLine(socket, { t: "diag", diag: state.diag, checks: state.checks });
+				writeLine(socket, diagFrame());
 				return true;
 			}
 			if (client !== socket) return false;
