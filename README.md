@@ -8,6 +8,8 @@ Debian programs), hosted by Node.js 24 embedded through
 The UI is built with [Native Shell (NSH)](https://nsh.dev) and packaged with
 `nsh package`.
 
-Status: design phase. Nothing is built yet.
+Status: proof of concept (M0 to M2) done on the reference device; see
+[docs/milestones/](docs/milestones/).
 
-Read [docs/architecture.md](docs/architecture.md) first.
+Read [docs/architecture.md](docs/architecture.md) first. The behavior as
+built is specified in [openspec/specs/](openspec/specs/).

@@ -1,12 +1,29 @@
 # al-mobile-runtime: architecture
 
-Status: design, 2026-12-12. Reviewed by two agents (agy, Codex) with
-consensus on everything except the owner items in section 13.2. Nothing has
-been built yet. Every claim is marked as one of:
+Status: PoC (M0 to M2) built and checked on the reference device, 2026-12-13
+(`docs/milestones/`). The design was reviewed by two agents (agy, Codex) with
+consensus on everything except the owner items in section 13.2.
+
+**What lives where.** This document keeps the purpose, the architecture,
+the design choices and their rationale, the pinned versions (section 8), the
+milestones (section 12) and the risk table (section 13). The behavior as
+built is specified in OpenSpec, under [`openspec/specs/`](../openspec/specs/):
+
+| Capability | Spec |
+|---|---|
+| Node startup and lifecycle (`NodeHost`, bootstrap) | [`node-host`](../openspec/specs/node-host/spec.md) |
+| Local bridge, protocol v1 (PoC subset) | [`local-bridge`](../openspec/specs/local-bridge/spec.md) |
+| Guest boot, exit, reboot, diagnostics | [`guest-lifecycle`](../openspec/specs/guest-lifecycle/spec.md) |
+| Terminal UI and interaction | [`terminal`](../openspec/specs/terminal/spec.md) |
+
+A rule is written in one place only: when a spec states it, this document
+links to the spec. Designed but unbuilt behavior stays here, marked as
+planned with its milestone, until an OpenSpec change builds it. Every claim
+is marked as one of:
 
 - **[verified]**: checked against source, documentation, a binary or a test
-  run, with the reference given. Section 15 records the tests run so far;
-  none of them ran on Android.
+  run, with the reference given; device checks name the device and Android
+  version. Section 15 and `docs/milestones/` record the tests run.
 - **[unverified]**: expected but not yet tested. Milestones (section 12)
   turn these into verified facts or into design changes.
 - **[decision]**: a choice made for this project.
@@ -38,7 +55,7 @@ device range is an owner decision (section 13.2).
 | Need | Choice | Why |
 |---|---|---|
 | A real Linux with real `fork`, MMU, ext4, TCP/IP, and the distributions' own arm64 packages | unkernel | The kernel is compiled to wasm (fast syscalls, real page tables); user programs are unmodified aarch64 binaries, so Alpine `apk` and Debian `apt` packages run as they are. [verified: unkernel README] |
-| A JS engine with WebAssembly and JSPI on Android | Node.js 24 via nodejs-mobile (Almanack fork) | unkernel requires `node >= 24` (`package.json` `engines`) and checks JSPI with a real suspend/resume round trip (`js/core/support.ts`). On Android, V8 keeps its JIT and native WebAssembly. Upstream Node 24.20.0 (the same V8 13.6 as the pinned nodejs-mobile) has JSPI without flags and runs unkernel (section 15.1); so does nodejs-mobile's `armeabi-v7a` build on the reference device, started from a plain executable (section 15.2). [verified; inside the NSH app: unverified] |
+| A JS engine with WebAssembly and JSPI on Android | Node.js 24 via nodejs-mobile (Almanack fork) | unkernel requires `node >= 24` (`package.json` `engines`) and checks JSPI with a real suspend/resume round trip (`js/core/support.ts`). On Android, V8 keeps its JIT and native WebAssembly. Upstream Node 24.20.0 (the same V8 13.6 as the pinned nodejs-mobile) has JSPI without flags and runs unkernel (section 15.1); so does nodejs-mobile's `armeabi-v7a` build on the reference device, started from a plain executable (section 15.2), and inside the NSH-packaged APK (`docs/milestones/m0-m1.md`, R1). [verified] |
 | Native UI, terminal, packaging without Gradle | NSH (`nsh package`) | NSH has a `Terminal` element (`nsh/base`), native WebSocket, Rust extensions (nshm), and packages an APK with the SDK build tools. [verified: nsh.dev docs] |
 
 **The NSH UI cannot run unkernel itself.** NSH runs TSX on QuickJS, which has
@@ -97,35 +114,24 @@ external infrastructure. Wisp enters at M3 and the audit stream at M4.
 
 ### 4.1 NSH app (TSX)
 
-- Entry `App.tsx`, modules in `src/`. Terminals use `<Terminal>` from
-  `nsh/base`: `onData` → input, `onResize` → `cols`/`rows`, `ref.write(text)`
-  ← output. NSH's terminal sends only committed IME text. [verified: nsh.dev
-  `elements/terminal`]
-- Connects to Node with the `websocket` standard module (`connect(url,
+Entry `App.tsx`; behavior in the [`terminal`](../openspec/specs/terminal/spec.md)
+spec. Design points:
+
+- Terminals use `<Terminal>` from `nsh/base` (`onData`, `onResize`,
+  `ref.write`); it sends only committed IME text. [verified: nsh.dev
+  `elements/terminal`; Chinese input on the reference device]
+- The UI connects with the `websocket` standard module (`connect(url,
   { headers })`), which can send an `Authorization` header on native hosts;
   the global `WebSocket` cannot set headers. [verified: nsh.dev
   `modules/standard-modules`]
-- `nsh.json` grants the local WebSocket. NSH's `http[].port` is a fixed
+- `app/nsh.json` grants the local WebSocket. NSH's `http[].port` is a fixed
   number (missing = any port) and Node listens on an ephemeral port, so the
   grant omits the port and the token protects the channel. [verified: nsh.dev
   `docs/sandbox-and-capabilities`; decision]
-
-  ```json
-  {
-    "dependencies": { "node-host": { "path": "ext/node-host" } },
-    "capabilities": {
-      "network": {
-        "http": [{ "host": "127.0.0.1", "methods": ["GET"], "schemes": ["ws"] }]
-      }
-    },
-    "android": { "allowBackup": false }
-  }
-  ```
-
-- Whether NSH's native WebSocket on Android is subject to Android's cleartext
-  policy is [unverified]. NSH documents `android.usesCleartextTraffic` for
-  `fetch` only. M2 tests `ws://127.0.0.1` without it; if blocked, move to the
-  Unix socket (section 6.1) rather than enabling cleartext app-wide.
+- Android's cleartext policy and NSH's native WebSocket: `ws://127.0.0.1`
+  works on Android 8.1, where the policy does not apply; Android 9+ is
+  [unverified] (R8). If it is blocked there, move to the Unix socket
+  (section 6.1) rather than enabling cleartext app-wide.
 - Limits that matter on Android [verified: nsh.dev standard modules]:
   `fs/promises` is unavailable on Android (`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`);
   `process.spawn` works on desktops only; at most 32 WebSockets per VM and
@@ -133,95 +139,49 @@ external infrastructure. Wisp enters at M3 and the audit stream at M4.
 
 ### 4.2 Rust nshm `ext/node-host`
 
-An nshm crate in `ext/node-host` with `#[native_module("node-host")]`,
-exporting a module `NodeHost` with `start(): Promise<string>` (JSON
-`{port, token}`) to TSX. [verified: nsh.dev `docs/nshm`, the `ext/` layout and
-the `#[module]` pattern; exact macro and task APIs come from NSH 0.9.0]
+An nshm crate with `#[native_module("node-host")]` exporting the module
+`NodeHost` with `start(): Promise<string>` to TSX. [verified: NSH 0.9.0 nshm
+API, M0] Its behavior (one start per process, retryable vs. permanent
+failures, the 60 s deadline, bundle extraction, directories, argv, the
+readiness handshake, stdio) is specified in
+[`node-host`](../openspec/specs/node-host/spec.md). The reasons behind it:
 
-**Directories** [decision]. Resolved by Rust through JNI, using the `JavaVM`
-and application `Context` from `ndk_context::android_context()` (NSH
-initializes `ndk-context`; never call `initialize_android_context`)
-[verified: nsh.dev `docs/android`]:
-
-| Purpose | Location |
-|---|---|
-| Extracted bundle | `getNoBackupFilesDir()/node/bundle-<sha256>/` |
-| Per-launch handshake | `getNoBackupFilesDir()/node/run/` |
-| Device-bound state (later: keys, data disks) | `getNoBackupFilesDir()/…` |
-| `TMPDIR`, V8 compile cache | `getCacheDir()/node-tmp/`, `getCacheDir()/node-compile-cache/` |
-
-`getFilesDir()` is not used: it is included in auto-backup.
-
-**Startup state machine** [decision]:
-`Idle → Starting(attempt) → Ready | Idle (retryable failure) | Fatal`.
-
-- Concurrent callers (and a recreated activity) await the same in-flight
-  attempt and receive the same result.
-- Each attempt holds a generation number. Only the current generation may
-  call `node::Start` or publish readiness; that check and the transition to
-  "starting Node" are one atomic step.
-- An attempt has a 60 s deadline. When it passes, the waiters get a
-  retryable timeout, but the machine stays in `Starting` until the old worker
-  finishes; a new attempt begins only after that. A fenced-off worker
-  discards its result.
-- Failures before `node::Start` is called (extraction, storage, JNI) are
-  retryable: the attempt settles for its waiters and the machine returns to
-  `Idle`.
-- Once `node::Start` has been called, the only outcomes are `Ready` or
-  `Fatal`. `Fatal` is permanent: Node cannot run twice in one process
-  [verified: fork `docs/FAQ.md`], and the UI asks for an app restart.
-
-**Steps of an attempt**:
-
-1. **Extract the bundle** if `bundle-<sha256>/` does not exist. The bundle is
-   one asset, `nodejs-project.tar` (Android's `AAssetDir` does not list
-   subdirectories), opened through JNI (`context.getAssets()`). Its SHA-256,
-   written by `scripts/build-aar.sh` as a separate asset, names the target
-   directory, so same-version development installs re-extract when the
-   content changes. Extract into a temp directory and rename it into place
-   only when complete; an interrupted extraction is never used. On low
-   storage, fail (retryable) and keep the previous bundle.
-2. **Prepare the handshake**: delete `run/`, generate a token (256 bits) and
-   a launch nonce.
-3. **Set up stdio** [decision]: Android app processes start with fd 1/2 on
-   `/dev/null`. Create pipes, start the reader threads, then `dup2` the pipes
-   onto fd 1/2. Readers never write to fd 1/2. In ordinary builds the readers
-   drain and discard; only a debug build flag forwards the lines (tagged
-   `node-stdio`) to the `log` crate. Whether NSH itself writes to
-   stdout/stderr is [unverified]; M0 checks that NSH logs still appear.
-4. **No `setenv`, no `chdir`** [decision]. Both are process-wide and unsafe in
-   a multi-threaded process; everything Node needs goes through argv and the
-   bootstrap script (section 4.4). All paths are absolute.
-5. **Start Node** on a dedicated thread with an 8 MiB stack (V8's own
-   `--stack-size` is left at its default). `libnode.so` exports
-   `node::Start(int, char**)` as `_ZN4node5StartEiPPc`; load it with
-   `dlopen("libnode.so")` (for example the `libloading` crate). argv is one
-   leaked contiguous buffer (libuv requires contiguous strings) followed by a
-   pointer array with `argv[argc] == NULL`. [verified: symbol in the arm64
-   binary; the plain `main()` embedder of section 15.2 starts the armeabi-v7a
-   binary on the reference device; contiguous argv in the fork's
-   `mobile-src/tools/mobile-test/android/testnode/app/src/main/cpp/native-lib.cpp`]
-
-   ```
-   node --max-old-space-size=256 <bundle>/main.mjs
-        --token=<token> --nonce=<nonce> --run-dir=<run> --tmp-dir=<cache>/node-tmp
-        --home=<noBackup> --compile-cache=<cache>/node-compile-cache [--ca=<pem>]
-   ```
-
-   Try calling the C++ function through a C-ABI function pointer first
-   (`(int, char**) -> int` has the same calling convention on aarch64)
-   [unverified]; if it misbehaves, add the three-line C++ shim the fork's
-   `native-lib.cpp` uses, built with NDK r27d.
-6. **Wait for the handshake file** `run/ready.json`, written by Node with
-   temp + rename after `listen()` succeeds: `{nonce, pid, port}` or
-   `{nonce, pid, error:{code, message}}`. Accept it only if the nonce matches.
-   Resolve `{port, token}` to TSX, or the error.
-7. **If `node::Start` returns** (the event loop drained, which normal
-   operation prevents because the listener is open): log the exit code and
-   enter `Fatal`. Do not panic. `process.exit()` and Node's default handling
-   of an uncaught exception or unhandled rejection never return here: they
-   leave through libc `exit()` and end the app process. [verified: fork
-   `native-lib.cpp` comment on `process.exit()`]
+- **Directories** [decision]: resolved through JNI from
+  `ndk_context::android_context()` (NSH initializes `ndk-context`; never call
+  `initialize_android_context`) [verified: nsh.dev `docs/android`].
+  `no_backup` holds the bundle, the handshake and device-bound state (later:
+  keys, data disks); the cache dir holds `TMPDIR` and the V8 compile cache.
+  `getFilesDir()` is not used because it is included in auto-backup.
+- **Startup state machine** [decision]: `Idle → Starting(generation) →
+  Ready | Idle (retryable) | Fatal`. Only the current generation may call
+  `node::Start`; the check and the transition are one atomic step, so a
+  timed-out attempt cannot start a second Node. Failures after `node::Start`
+  are permanent because Node cannot run twice in one process [verified: fork
+  `docs/FAQ.md`].
+- **The bundle is one tar asset** because Android's `AAssetDir` does not
+  list subdirectories; its SHA-256 names the target directory, so
+  same-version development installs re-extract when the content changes.
+- **Stdio** [decision]: Android app processes start with fd 1/2 on
+  `/dev/null`, so Node's output is piped and drained; only the
+  `debug-stdio` feature forwards it, because ordinary builds must not log
+  terminal data (section 6.4).
+- **No `setenv`, no `chdir`** [decision]: both are process-wide and unsafe
+  in a multi-threaded process; Node gets absolute paths in argv and the
+  bootstrap sets `process.env` (section 4.4).
+- **Calling `node::Start`**: `libnode.so` exports `node::Start(int, char**)`
+  as `_ZN4node5StartEiPPc`; Rust loads it with `dlopen` (`libloading`) and
+  calls it through a C-ABI function pointer, with argv in one contiguous,
+  leaked buffer (libuv requires contiguous strings) and `argv[argc] ==
+  NULL`. [verified: works on `armeabi-v7a`, R4; contiguous argv: fork
+  `mobile-src/tools/mobile-test/android/testnode/app/src/main/cpp/native-lib.cpp`]
+  If the pointer call ever misbehaves on another ABI, add the three-line C++
+  shim the fork's `native-lib.cpp` uses, built with NDK r27d.
+- **The 8 MiB thread stack**: V8's own `--stack-size` is left at its
+  default.
+- `process.exit()` and Node's default handling of an uncaught exception or
+  unhandled rejection never return to `node::Start`'s caller: they leave
+  through libc `exit()` and end the app process [verified: fork
+  `native-lib.cpp` comment]. Hence the bootstrap's fatal state (section 6.3).
 
 ### 4.3 Android library `node-host.aar`
 
@@ -248,7 +208,8 @@ node-host.aar
 - `minSdkVersion 24` matches the API level the fork builds `libnode.so` for,
   and satisfies NSH's ≤ 26 rule. [decision]
 - `libc++_shared.so` comes from a local NDK r27d,
-  `toolchains/llvm/prebuilt/<host>/sysroot/usr/lib/aarch64-linux-android/`,
+  `toolchains/llvm/prebuilt/<host>/sysroot/usr/lib/<triple>/` (`arm-linux-androideabi`
+  for `armeabi-v7a`, `aarch64-linux-android` for `arm64-v8a`),
   with its SHA-256 recorded by the script. Exactly one copy may end up in the
   APK. If NSH ships its own, it must be from NDK r27 or come with evidence of
   ABI compatibility; otherwise stop and escalate. [decision]
@@ -281,55 +242,41 @@ Extracted to `<noBackupFilesDir>/node/bundle-<sha256>/`; the entry is
 
 ### 4.4 Node bundle
 
-**`main.mjs` (bootstrap)** runs first and imports nothing else statically:
+`main.mjs` (bootstrap) runs first and imports nothing else statically, so
+the environment is in place before any dependency reads it; `src/app.mjs` is
+the bridge and the guest. Behavior: [`node-host`](../openspec/specs/node-host/spec.md)
+(bootstrap, readiness, fatal state),
+[`local-bridge`](../openspec/specs/local-bridge/spec.md) and
+[`guest-lifecycle`](../openspec/specs/guest-lifecycle/spec.md). The reasons
+behind it:
 
-1. Parse argv.
-2. Set `process.env.TMPDIR` and `process.env.HOME` (Android has no `/tmp`, and
-   Node's `os.tmpdir()` returns `/tmp` when `TMPDIR`/`TMP`/`TEMP` are unset;
-   `os.tmpdir()` and `os.homedir()` follow `process.env` at call time).
-   [verified: Node 24.20.0 on desktop; fork `docs/EMBEDDING.md`] These writes
-   happen on the Node thread; the residual multi-threading risk is accepted.
-3. `module.enableCompileCache(<dir>)` and, if `--ca` is given,
-   `tls.setDefaultCACertificates()` (Node trusts only its bundled Mozilla
-   roots, not the device store). [verified: both exist in Node 24.20.0; fork
-   `docs/FAQ.md`]
-4. Install `uncaughtException` and `unhandledRejection` handlers that only
-   report and enter the fatal state (section 6.3). They do not try to recover.
-5. Start the WebSocket server on `127.0.0.1:0` (the `ws` package; Node 24 has
-   a WebSocket client but no server). The open listener keeps the event loop
-   alive from here on.
-6. `await import("./src/app.mjs")`. If the import fails, write the handshake
-   file with `{error}` instead of the port.
-7. Write `run/ready.json` (temp + rename) with the nonce.
-
-**`src/app.mjs`**:
-
-- Calls `checkSupport()` (unkernel) and reports the result.
-- `createKernel()` with:
-  - `distro`: absolute path of `distro/alpine.erofs`. The root is an overlay
-    with an in-memory upper layer; no disk options are needed. [verified on
-    desktop]
-  - `memoryMiB`: try 384, then 256, 192, 128 (the Node default of 2048 is
-    too much for a phone). On the 32-bit reference device the app process
-    cannot allocate 384 MiB of wasm memory, although a plain executable can;
-    256 works (`docs/milestones/m0-m1.md`). The host never gets guest memory back until the kernel stops
-    (no balloon). [verified: unkernel README]
-  - no `net` in M0 to M2: networking is off. [verified on desktop] From M3:
-    `net: wispBackend("wss://<server>/wisp/", { headers: { Authorization:
-    "Bearer <device token>" } })`. Never `directBackend()` in production
-    (section 9).
-  - inline mode (the default), one CPU. `worker: true` and `cpus > 1` depend
-    on `worker_threads` under nodejs-mobile [unverified; later].
-- One pty per terminal session: `vm.spawn()` gives a login shell with
-  `write`, `resize(cols, rows)` (the guest gets SIGWINCH), `output` and
-  `ended`. The guest program waits while nobody reads its output, which gives
-  natural backpressure. [verified: unkernel README "Run programs"]
-- On any VM exit (`exited.kind` = `halt`, `panic`, `trap`, `fatal`, or
-  `stopped`; `js/core/kernel.ts` `ExitKind`) while Node is healthy: end all
-  ptys, fail pending operations with `vm_exited`, report `exited`, and boot a
-  fresh guest when the UI sends `reboot`. A second `createKernel()` in the
-  same Node process works. [verified on desktop after `halt`; Android and
-  abnormal exits unverified]
+- `TMPDIR` and `HOME` are set in `process.env` by the bootstrap: Android has
+  no `/tmp`, Node's `os.tmpdir()` returns `/tmp` when `TMPDIR`/`TMP`/`TEMP`
+  are unset, and `os.tmpdir()`/`os.homedir()` follow `process.env` at call
+  time. [verified: Node 24.20.0 on desktop; fork `docs/EMBEDDING.md`] These
+  writes happen on the Node thread; the residual multi-threading risk is
+  accepted.
+- `tls.setDefaultCACertificates()` for a private CA (`--ca`), because Node
+  trusts only its bundled Mozilla roots, not the device store. [verified:
+  Node 24.20.0; fork `docs/FAQ.md`]
+- The WebSocket server is the `ws` package: Node 24 has a WebSocket client
+  but no server. The open listener keeps the event loop alive.
+- Guest memory steps down from 384 MiB: the Node default of 2048 is too much
+  for a phone, and on the 32-bit reference device the app process cannot
+  allocate 384 MiB of wasm memory, although a plain executable can (R13).
+  The host never gets guest memory back until the kernel stops (no balloon).
+  [verified: unkernel README; `docs/milestones/m0-m1.md`]
+- No guest `net` in M0 to M2. From M3: `net: wispBackend("wss://<server>/wisp/",
+  { headers: { Authorization: "Bearer <device token>" } })`. Never
+  `directBackend()` in production (section 9). [decision]
+- Inline mode, one CPU. `worker: true` and `cpus > 1` depend on
+  `worker_threads` under nodejs-mobile [unverified; later, R10].
+- One pty per session (`vm.spawn()`): the guest program waits while nobody
+  reads its output, which gives natural backpressure. [verified: unkernel
+  README "Run programs"]
+- A second `createKernel()` in the same Node process works, so a guest exit
+  is recoverable without restarting Node. [verified: on desktop and on the
+  reference device after `halt` and `panic`]
 - Never call `process.exit()`.
 
 ### 4.5 Server side (not in this repo)
@@ -356,112 +303,88 @@ is an owner item (section 13.2).
 
 ```
 TSX mount
-  └─ NodeHost.start()                                     (Rust, section 4.2)
-       ├─ resolve dirs via JNI
-       ├─ extract nodejs-project.tar → bundle-<sha256>/ (if missing)
-       ├─ delete run/, generate token + nonce
-       ├─ stdio pipes + readers, then dup2
-       ├─ thread "node" (8 MiB): node::Start(argv, NULL-terminated)
-       │     main.mjs: env, compile cache, CA, error handlers,
+  └─ NodeHost.start()                                  (node-host spec)
+       ├─ resolve dirs via JNI, extract the bundle if needed
+       ├─ delete run/, generate token + nonce, stdio pipes
+       ├─ thread "node" (8 MiB): node::Start(argv)
+       │     main.mjs: env, compile cache, CA, fatal handlers,
        │               listen 127.0.0.1:0, import src/app.mjs, write run/ready.json
-       │     src/app.mjs: checkSupport(), createKernel() → boot (state "booting" → "ready")
-       └─ wait for run/ready.json with matching nonce (60 s) → {port, token}
-TSX: websocket.connect("ws://127.0.0.1:<port>/", { headers: { Authorization: "Bearer <token>" } })
-Node → TSX: hello {v:1, vm:{state}, sessions:[…]}
-TSX (after the terminal's first onResize): open {rid, cols, rows} → opened {rid, id}
+       │     src/app.mjs: checkSupport(), createKernel() → boot (in the background)
+       └─ wait for run/ready.json with the matching nonce (60 s) → {port, token}
+TSX: connect ws://127.0.0.1:<port>/ with Authorization: Bearer <token>
+Node → TSX: hello {v:1, vm:{state}, sessions}                (local-bridge spec)
+TSX, once the guest is ready and the terminal has a size: open → opened, or attach
 ```
 
 ## 6. Local protocol (TSX ↔ Node), version 1
 
-### 6.1 Transport and connection rules
+What is built is specified in
+[`local-bridge`](../openspec/specs/local-bridge/spec.md) (the PoC subset of
+v1). This section keeps the transport decision, the parts of the v1 design
+that are planned but not built, and the logging policy.
 
-- M0 to M2: TCP on `127.0.0.1`, ephemeral port, `Authorization: Bearer
-  <token>` checked at the HTTP upgrade; a missing or wrong token gets 401 and
-  no WebSocket. [decision]
-- At most **one authenticated client**; a new authenticated client replaces
-  the old one (the old one is closed).
-- At most **4 pending handshakes**. The limit and a **5 s** deadline start
-  when the TCP connection is accepted, before any HTTP bytes arrive. Over the
-  limit the socket is closed at once; HTTP 503 is sent only when a complete
-  request has been read and the limit is then exceeded.
-- The token is never logged.
+### 6.1 Transport
+
+- M0 to M2: a WebSocket on `127.0.0.1`, ephemeral port, bearer token checked
+  at the HTTP upgrade. [decision] Other apps on the device can reach the
+  port; the 256-bit token is the only protection, which is acceptable only
+  while builds carry no credentials.
 - **Before any build that carries real credentials (M3 onward), the TCP
   channel is replaced by a Unix socket between Rust and Node, with the nshm
   exposing the stream to TSX**, so nothing listens on a port that other apps
   on the device can reach. [decision]
 
-### 6.2 Messages
+### 6.2 Planned, not built (M5 unless noted)
 
-Text frames, JSON objects with a type field `t`. Each frame is at most
-**64 KiB after JSON encoding**, in both directions; TSX splits pastes.
+The PoC scope of M2 (agreed 2026-12-12) moved these parts of the v1 design
+out of M2. They become specs only when an OpenSpec change builds them.
 
-| Direction | Message | Meaning |
-|---|---|---|
-| Node → TSX | `{t:"hello", v:1, vm:{state, exit?, error?}, sessions:[{id, cols, rows, off}]}` | First message after authentication. `state`: `booting`, `ready`, `exited` (with `exit:{kind, code, reason}`), `failed` (`createKernel()` rejected; `error:{code, message}`), `fatal` (section 6.3) |
-| TSX → Node | `{t:"open", rid, cols, rows}` | New pty. Sent after the terminal's first `onResize` |
-| Node → TSX | `{t:"opened", rid, id}` | Session created; Node allocates `id` |
-| TSX → Node | `{t:"attach", rid, id, from}` | Reattach to a retained session from byte offset `from` |
-| Node → TSX | `{t:"gap", id, from, to}` | Output in `[from, to)` was evicted from the ring |
-| Node → TSX | `{t:"attached", rid, id, off}` | Replay finished; live output follows |
-| TSX → Node | `{t:"in", id, d}` | Terminal input (`onData`) |
-| TSX → Node | `{t:"resize", id, cols, rows}` | Terminal size (`onResize`) |
-| TSX → Node | `{t:"close", id}` | Hang up the session |
-| Node → TSX | `{t:"out", id, off, d}` | Output text; `off` = offset of its first byte |
-| Node → TSX | `{t:"end", id, code?, signal?}` | Session ended (after the last `out`) |
-| Node → TSX | `{t:"boot", stage}` | Kernel boot progress (`onProgress`) |
-| Node → TSX | `{t:"kernel", line, important}` | Kernel log lines (unkernel `ConsoleRouter`) |
-| Node → TSX | `{t:"exited", kind, code, reason}` | VM ended (section 4.4) |
-| TSX → Node | `{t:"reboot", rid}` | Boot a fresh guest after `exited` or `failed` |
-| TSX → Node | `{t:"step", …}` | UI step events for the audit stream; rejected with `unsupported` until M4 |
-| Node → TSX | `{t:"error", rid?, id?, code, message}` | Request failed |
-| Node → TSX | `{t:"fatal", code, message}` | Node entered the fatal state; followed by close 4001 |
+- **Handshake limits**: at most 4 pending handshakes, with a 5 s deadline
+  starting when the TCP connection is accepted; over the limit the socket is
+  closed at once, and HTTP 503 is sent only after a complete request. (Moot
+  once the Unix socket replaces TCP in M3.)
+- **Request ordering and versioning**: `rid` strictly increasing per
+  connection (`error bad_rid` otherwise); a `hello` version mismatch closes
+  with code 4000.
+- **Several sessions in the UI** (Node already allows 8).
+- **Reattach by byte offset**: `out` carries `off` (UTF-8 bytes of the
+  decoded text); a 256 KiB ring per session, cut at character boundaries;
+  `{t:"attach", rid, id, from}` replays from `max(from, ring start)`, with
+  `{t:"gap", id, from, to}` first if output was lost and `attached` carrying
+  `off`. The PoC replays a 64 Ki-character ring without offsets.
+- **Retention grace period**: a pty survives a socket drop for 5 minutes,
+  then is hung up. In the PoC sessions live until the shell or the guest
+  ends.
+- **Backpressure, full form**: one connection-wide send queue for replay and
+  live output, pausing all ptys above 1 MiB and resuming below 256 KiB,
+  round-robin; input capped at 1 MiB per session (`error input_overflow`).
+  NSH's `websocket` module also stops network reads while 8 messages or
+  8 MiB are unread [verified: nsh.dev standard modules].
+- **Fatal state, full form**: reject `open`, `attach` and `reboot` explicitly
+  (the PoC closes the connection right after `hello` instead).
+- **Kernel log lines** to the UI (`{t:"kernel", line, important}`, unkernel
+  `ConsoleRouter`).
+- **`{t:"step", …}`** UI step events for the audit stream (M4).
+- **Responsiveness gate**: input echo within 200 ms while
+  `yes > /dev/null` runs (measured 3–35 ms on the Node side in M2, but not
+  end to end).
 
-Rules:
+### 6.3 Fatal state
 
-- `rid` is a strictly increasing integer per connection. Any `rid` not
-  greater than the highest seen gets `error bad_rid` and creates nothing.
-- TSX sends `in`/`resize` only after `opened`; unknown `id` → `error`.
-- `cols` and `rows` must be 1..1000, otherwise `error`.
-- A `hello` version mismatch closes the socket with code 4000.
-- At most 8 sessions.
-
-### 6.3 Output, backpressure and lifecycle
-
-- **Text**: UTF-8 with replacement (`TextDecoder`, `fatal: false`,
-  `stream: true`), one decoder per session; Node flushes the decoder and sends
-  the trailing output before `end`.
-- **Offsets** count UTF-8 bytes of the decoded text Node sends, not raw pty
-  bytes.
-- **Backpressure**: one connection-wide send queue covers replay and live
-  output, with capacity checked before each frame is enqueued. Above 1 MiB
-  buffered, Node stops reading every pty's output and replay; it resumes all
-  below 256 KiB, serving sources round-robin. The guest then waits, so
-  nothing is truncated. Queued input per session is capped at 1 MiB; beyond
-  it, `error input_overflow` and the frame is dropped. NSH's `websocket`
-  module also stops network reads while 8 messages or 8 MiB are unread.
-  [verified: nsh.dev standard modules]
-- **Retention**: ptys belong to Node and survive a socket drop for a 5-minute
-  grace period. Each session keeps a 256 KiB ring of sent text, cut and
-  evicted only at character boundaries. `attach` replays from
-  `max(from, ring start)` (a `from` inside a character rounds up to the next
-  boundary), sending `gap` first if output was lost and `attached` last.
-  After the grace period the pty is hung up.
-- **Fatal state** (uncaught exception or unhandled rejection in Node): the
-  current client gets `fatal` and close 4001; afterwards the listener answers
-  every new connection with `hello` (`vm.state: "fatal"`) and closes it, and
-  rejects `open`, `attach` and `reboot`. It stays up for these status checks
-  for the life of the process. The UI shows "restart the app".
-- **Responsiveness**: in inline mode a busy guest and the bridge take turns on
-  one thread. M2 requires input echo within 200 ms while `yes > /dev/null`
-  runs. Worker mode is a later option.
+An uncaught exception or unhandled rejection in Node would end the app
+process (section 4.2), so the bootstrap turns it into a permanent fatal
+state that the bridge reports and the UI shows as "restart the app". The
+exact behavior is in the `node-host` and `local-bridge` specs. [decision]
 
 ### 6.4 Logging policy
 
 Ordinary builds log structured lifecycle events only. Never log message
 payloads, terminal input or output, tokens or credentials. Uncaught errors
 are reported as `{code, message}`, the message truncated to 200 characters,
-no stack. Stacks and raw stdio forwarding (section 4.2 step 3) require the
-debug build flag. Until a lint rule exists, this is a review checklist item.
+no stack. Stacks and raw stdio forwarding (`debug-stdio`, section 4.2)
+require the debug build flag. Until a lint rule exists, this is a review
+checklist item. PoC builds enable `debug-stdio` and log the M1 check
+results (command output included) and echo timings; release builds must not.
 
 ## 7. nodejs-mobile embedding rules
 
@@ -489,7 +412,7 @@ The fork's `docs/EMBEDDING.md` describes environment variables to set before
 
 | Need | How [decision] |
 |---|---|
-| Heap cap | `--max-old-space-size=256` in argv (an absolute old-generation limit; the `-percentage` form scales from total device RAM, since Android has no per-app limit for it to read). M0 records `process.execArgv` and `v8.getHeapStatistics().heap_size_limit` against a baseline run without the flag on the same device |
+| Heap cap | `--max-old-space-size=192` in argv (an absolute old-generation limit; the `-percentage` form scales from total device RAM, since Android has no per-app limit for it to read). M0 on the reference device: `heap_size_limit` 240 MiB; a baseline run without the flag is not measured yet [verified: `docs/milestones/m0-m1.md`] |
 | `TMPDIR`, `HOME` | `process.env` in the bootstrap (section 4.4) |
 | Private CA | `tls.setDefaultCACertificates()` in the bootstrap |
 | Compile cache | `module.enableCompileCache()` in the bootstrap |
@@ -504,7 +427,7 @@ per-app memory cgroup limit applies is [unverified].
 
 - One Node instance per process, never restartable (section 4.2).
 - `process.exit()`, an uncaught exception or an unhandled rejection ends the
-  app process (section 4.2 step 7); the bootstrap's handlers turn the last
+  app process (section 4.2); the bootstrap's handlers turn the last
   two into the fatal state instead (section 6.3).
 - `child_process` is not usable. unkernel does not need it.
 - Flavor [decision]: **`full`**. `lite` drops ICU, the inspector and
@@ -521,7 +444,7 @@ per-app memory cgroup limit applies is [unverified].
 | Alpine image | `https://github.com/pithings/unkernel/releases/download/v0.3.0-261208-e33fa0c/alpine.erofs`, 4,046,848 bytes, SHA-256 `dc82c43f120ba8e0ff9444dc80da489519c8e97fcd9c979b99630e12f297046a`, image `alpine-3.24.4-aec4c39d8fbadfdc`. Bundled in the APK, never downloaded at run time | the release's `distros.json` [verified] |
 | `ws` | 8.23.2, locked in `package-lock.json` | npm |
 | NSH CLI | **0.9.0** (tag `v0.9.0`, commit `24aaed6cad66d4456cbaae5145694dd9c1aafae0`), installed with `curl -fsSL https://nsh.dev/install.sh \| NSH_VERSION=v0.9.0 sh` (the script checks the archive's SHA-256). Not Homebrew and not `nsh update`, which follow the latest release. The running CLI selects the native runtime, so the CLI version is the pin | nsh.dev `docs/installation` [verified] |
-| Rust | 1.99.1 (`rust-toolchain.toml`), target `aarch64-linux-android` | rustup |
+| Rust | 1.99.1 (`rust-toolchain.toml`), targets `armv7-linux-androideabi` (PoC, `armeabi-v7a`) and `aarch64-linux-android` (later, `arm64-v8a`) | rustup |
 | JDK | 17 | |
 | Android SDK | `platforms;android-35`, build-tools 35.0.1 | sdkmanager |
 | Android NDK | r27d `27.3.13750724` (matches the fork) | sdkmanager |
@@ -559,20 +482,27 @@ device can modify the app, Node and the guest. Therefore:
    [verified: unkernel `kernel/patches/linux/wasm-add-kw_defconfig.patch`]
    Process-level auditing that counts is done on the target hosts.
 
-## 10. Repository layout (proposed)
+## 10. Repository layout
 
 ```
 al-mobile-runtime/
 ├── AGENTS.md                  rules for agents working here
 ├── README.md
-├── docs/architecture.md       this document
+├── docs/
+│   ├── architecture.md        this document
+│   ├── milestones/            device records per milestone
+│   └── plans/                 hand-off plans
+├── openspec/
+│   ├── config.yaml            OpenSpec project rules (markers, one source per rule)
+│   ├── specs/                 behavior as built, one directory per capability
+│   └── changes/               proposals in progress; archive/ once merged
+├── .agents/skills/, .claude/skills/   OpenSpec workflow skills (generated by `openspec init`)
 ├── app/                       the NSH app; `nsh package` runs here
 │   ├── App.tsx
-│   ├── src/
 │   ├── nsh.json, nsh.lock
 │   └── ext/node-host/         Rust nshm
 │       ├── Cargo.toml         [package.metadata.nsh.android] libraries
-│       ├── src/lib.rs
+│       ├── src/lib.rs, src/android.rs
 │       └── android/node-host.aar      generated, gitignored
 ├── node-project/              the Node bundle (section 4.3 layout)
 │   ├── main.mjs
@@ -580,6 +510,7 @@ al-mobile-runtime/
 │   ├── package.json, package-lock.json
 ├── rust-toolchain.toml
 ├── scripts/
+│   ├── env.sh                 shared paths; build outputs on local disk
 │   ├── check-env.sh           verify the pinned toolchain (section 8)
 │   ├── fetch-libnode.sh       download the pinned nodejs-mobile zip, verify SHA-256
 │   ├── fetch-distro.sh        download the pinned Alpine image, verify SHA-256
@@ -611,7 +542,9 @@ design.
 ## 12. Milestones
 
 Each milestone ends with a short record in `docs/` of what was verified, on
-which device and Android version. M0 to M2 are hermetic (section 3).
+which device and Android version. From M3 on, a milestone's behavior is built as an
+OpenSpec change (`openspec/changes/`) and merged into `openspec/specs/` when
+it is archived. M0 to M2 are hermetic (section 3).
 Milestone APKs stay internal (section 13.2, licenses); each carries a record
 of the pinned artifacts and their hashes.
 

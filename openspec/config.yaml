@@ -1,0 +1,25 @@
+schema: spec-driven
+skillsScope: project
+
+context: |
+  Write all artifacts in English.
+  Specs describe behavior as built and checked. A behavior that is designed but
+  not built goes in a change proposal or in docs/architecture.md (marked as
+  planned, with its milestone), never in openspec/specs/ as if it existed.
+  Tag every requirement with one of: [verified: <device, Android version and
+  record file, or source reference>], [unverified], [decision]. A device check
+  names the device and its Android version (the reference device is the Lenovo
+  StarView, Android 8.1 / API 27, armeabi-v7a).
+  docs/architecture.md keeps the rationale, the pinned versions and the risk
+  table (section 13); specs keep the behavior. Do not copy a rule into both:
+  link to it. When a change proves or disproves a risk, update section 13 in
+  the same commit.
+  Node must never exit, and the guest network never uses directBackend()
+  outside local experiments (AGENTS.md).
+
+rules:
+  proposal:
+    - Name the milestone (docs/architecture.md section 12) the change belongs to.
+    - State what is out of scope.
+  tasks:
+    - End with the device check needed (device, Android version, what to run, the record file to update), or say why none is needed.
