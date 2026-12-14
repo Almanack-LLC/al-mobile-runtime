@@ -1,13 +1,16 @@
 //! The Android implementation: directories through JNI, bundle extraction,
-//! stdio, `node::Start` on its own thread, and the readiness handshake.
+//! stdio, `node::Start` on its own thread, readiness handshake, and the
+//! Unix-socket bridge client.
 
 use std::ffi::{CString, c_char, c_int};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::FromRawFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use jni::JNIEnv;
@@ -18,11 +21,19 @@ const NODE_STACK: usize = 8 * 1024 * 1024;
 const HEAP_MIB: u32 = 192;
 const BUNDLE_ASSET: &str = "nodejs-project.tar";
 const STAMP_ASSET: &str = "nodejs-project.sha256";
+const MAX_WRITE_FRAME: usize = 64 * 1024;
+const MAX_READ_FRAME: usize = 512 * 1024;
+
+#[derive(Clone)]
+struct ReadyInfo {
+    socket: String,
+    token: String,
+}
 
 enum State {
     Idle,
     Starting { generation: u64 },
-    Ready(String),
+    Ready(ReadyInfo),
     Fatal(String),
 }
 
@@ -31,8 +42,14 @@ struct Machine {
     generation: u64,
 }
 
+struct Conn {
+    reader: Arc<Mutex<BufReader<UnixStream>>>,
+    writer: Arc<Mutex<UnixStream>>,
+}
+
 static MACHINE: Mutex<Machine> = Mutex::new(Machine { state: State::Idle, generation: 0 });
 static CHANGED: Condvar = Condvar::new();
+static CONN: Mutex<Option<Conn>> = Mutex::new(None);
 
 /// An attempt's failure: retryable before `node::Start` was called,
 /// permanent after.
@@ -41,12 +58,16 @@ enum Failure {
     Fatal(String),
 }
 
+fn ready_json(info: &ReadyInfo) -> String {
+    serde_json::json!({ "socket": info.socket }).to_string()
+}
+
 pub fn start() -> Result<String, String> {
     let deadline = Instant::now() + READY_TIMEOUT;
     let mut m = MACHINE.lock().unwrap();
     let generation = loop {
         match &m.state {
-            State::Ready(json) => return Ok(json.clone()),
+            State::Ready(info) => return Ok(ready_json(info)),
             State::Fatal(e) => return Err(e.clone()),
             State::Starting { .. } => {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -70,9 +91,10 @@ pub fn start() -> Result<String, String> {
     let mut m = MACHINE.lock().unwrap();
     let current = matches!(m.state, State::Starting { generation: g } if g == generation);
     let result = match outcome {
-        Ok(json) => {
+        Ok(info) => {
+            let json = ready_json(&info);
             if current {
-                m.state = State::Ready(json.clone());
+                m.state = State::Ready(info);
             }
             Ok(json)
         }
@@ -93,9 +115,106 @@ pub fn start() -> Result<String, String> {
     result
 }
 
+pub fn connect() -> Result<(), String> {
+    let info = {
+        let m = MACHINE.lock().unwrap();
+        match &m.state {
+            State::Ready(info) => info.clone(),
+            State::Fatal(e) => return Err(e.clone()),
+            _ => return Err("node-host: Node is not started".to_owned()),
+        }
+    };
+
+    let mut stream = UnixStream::connect(&info.socket)
+        .map_err(|e| format!("node-host: connect {}: {e}", info.socket))?;
+    let auth = serde_json::json!({ "t": "auth", "token": info.token }).to_string();
+    stream
+        .write_all(auth.as_bytes())
+        .and_then(|_| stream.write_all(b"\n"))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("node-host: auth write: {e}"))?;
+
+    let read_stream = stream.try_clone().map_err(|e| format!("node-host: clone stream: {e}"))?;
+    let next = Conn {
+        reader: Arc::new(Mutex::new(BufReader::new(read_stream))),
+        writer: Arc::new(Mutex::new(stream)),
+    };
+
+    let prev = CONN.lock().unwrap().replace(next);
+    if let Some(old) = prev {
+        if let Ok(w) = old.writer.lock() {
+            let _ = w.shutdown(Shutdown::Both);
+        }
+    }
+    Ok(())
+}
+
+pub fn read() -> Result<Option<String>, String> {
+    let reader = {
+        let guard = CONN.lock().unwrap();
+        match guard.as_ref() {
+            Some(c) => Arc::clone(&c.reader),
+            None => return Ok(None),
+        }
+    };
+
+    let mut r = reader.lock().unwrap();
+    let mut buf = Vec::new();
+    let mut limited = (&mut *r).take((MAX_READ_FRAME + 1) as u64);
+    let n = limited.read_until(b'\n', &mut buf).map_err(|e| format!("node-host: read: {e}"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > MAX_READ_FRAME && !buf.ends_with(b"\n") {
+        let _ = close();
+        return Err("node-host: incoming frame exceeded limit".to_owned());
+    }
+    if buf.ends_with(b"\n") {
+        buf.pop();
+    }
+    if buf.ends_with(b"\r") {
+        buf.pop();
+    }
+    let text = String::from_utf8(buf).map_err(|e| format!("node-host: utf8: {e}"))?;
+    Ok(Some(text))
+}
+
+pub fn write(line: String) -> Result<(), String> {
+    if line.len() > MAX_WRITE_FRAME {
+        return Err("node-host: outgoing frame exceeds 64 KiB".to_owned());
+    }
+    if line.contains('\n') || line.contains('\r') {
+        return Err("node-host: outgoing frame must not contain newlines".to_owned());
+    }
+    let writer = {
+        let guard = CONN.lock().unwrap();
+        match guard.as_ref() {
+            Some(c) => Arc::clone(&c.writer),
+            None => return Err("node-host: not connected".to_owned()),
+        }
+    };
+
+    let mut w = writer.lock().unwrap();
+    w.write_all(line.as_bytes())
+        .and_then(|_| w.write_all(b"\n"))
+        .and_then(|_| w.flush())
+        .map_err(|e| format!("node-host: write: {e}"))
+}
+
+pub fn close() -> Result<(), String> {
+    let prev = CONN.lock().unwrap().take();
+    if let Some(old) = prev {
+        if let Ok(w) = old.writer.lock() {
+            let _ = w.shutdown(Shutdown::Both);
+        }
+    }
+    Ok(())
+}
+
 /// Called by the Node thread when `node::Start` returns: Node cannot run again.
 fn node_returned(code: c_int) {
     log::error!(target: "node-host", "node::Start returned {code}; the runtime is gone until the app restarts");
+    let _ = close();
     let mut m = MACHINE.lock().unwrap();
     m.state = State::Fatal(format!("node-host: Node exited ({code}); restart the app"));
     CHANGED.notify_all();
@@ -106,7 +225,7 @@ struct Dirs {
     cache: PathBuf,
 }
 
-fn attempt(generation: u64) -> Result<String, Failure> {
+fn attempt(generation: u64) -> Result<ReadyInfo, Failure> {
     let r = |e: String| Failure::Retryable(format!("node-host: {e}"));
 
     let context = ndk_context::android_context();
@@ -176,11 +295,12 @@ fn attempt(generation: u64) -> Result<String, Failure> {
     if let Some(err) = ready.get("error") {
         return Err(fatal(format!("Node failed to start: {err}")));
     }
-    let port = ready
-        .get("port")
-        .and_then(|p| p.as_u64())
-        .ok_or_else(|| fatal("ready.json has no port".to_owned()))?;
-    Ok(serde_json::json!({ "port": port, "token": token }).to_string())
+    let socket = ready
+        .get("socket")
+        .and_then(|s| s.as_str())
+        .ok_or_else(|| fatal("ready.json has no socket".to_owned()))?
+        .to_owned();
+    Ok(ReadyInfo { socket, token })
 }
 
 type NodeStart = unsafe extern "C" fn(c_int, *mut *mut c_char) -> c_int;

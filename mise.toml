@@ -8,6 +8,10 @@ node = "24.24.0"
 description = "Verify pinned Android/NSH/Rust/JDK toolchain"
 run = "./scripts/check-env.sh"
 
+[tasks.test]
+description = "Run host-side Node unit tests"
+run = "node --test node-project/test/*.test.mjs"
+
 [tasks.cargo-check]
 description = "Type-check the Rust node-host crate for armv7-linux-androideabi"
 run = "cargo check --manifest-path app/ext/node-host/Cargo.toml --target armv7-linux-androideabi"

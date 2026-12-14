@@ -1,8 +1,8 @@
-// Bootstrap of the embedded Node (docs/architecture.md section 4.4).
+// Bootstrap of the embedded Node (openspec/specs/node-host/spec.md).
 // Imports nothing else statically, so the environment below is in place
 // before any dependency reads it.
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { chmodSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import module from "node:module";
 import path from "node:path";
 import tls from "node:tls";
@@ -40,15 +40,17 @@ function enterFatal(code, err) {
 process.on("uncaughtException", (err) => enterFatal("uncaught_exception", err));
 process.on("unhandledRejection", (err) => enterFatal("unhandled_rejection", err));
 
-// Only the bridge's WebSocket upgrades are served; everything else is 404.
-const server = createServer((req, res) => {
-	res.writeHead(404).end();
-});
+const sockPath = path.join(args["run-dir"], "bridge.sock");
+try {
+	unlinkSync(sockPath);
+} catch {}
+
+const server = createServer();
 await new Promise((resolve, reject) => {
 	server.once("error", reject);
-	server.listen(0, "127.0.0.1", resolve);
+	server.listen(sockPath, resolve);
 });
-const { port } = server.address();
+chmodSync(sockPath, 0o600);
 
 try {
 	const { start } = await import("./src/app.mjs");
@@ -57,4 +59,4 @@ try {
 	writeReady({ error: { code: "import_failed", message: String(err?.message ?? err).slice(0, 200) } });
 	throw err;
 }
-writeReady({ port });
+writeReady({ socket: sockPath });

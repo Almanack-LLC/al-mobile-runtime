@@ -9,10 +9,5 @@
       "features": ["debug-stdio"]
     }
   },
-  "capabilities": {
-    "network": {
-      "http": [{ "host": "127.0.0.1", "methods": ["GET"], "schemes": ["ws"] }]
-    }
-  },
   "android": { "allowBackup": false }
 }

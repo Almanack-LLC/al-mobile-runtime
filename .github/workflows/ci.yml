@@ -83,6 +83,9 @@ jobs:
       - name: Verify pinned toolchain
         run: mise run check-env
 
+      - name: Run host-side Node unit tests
+        run: mise run test
+
       - name: Check Rust extension (armv7-linux-androideabi)
         run: mise run cargo-check
 
