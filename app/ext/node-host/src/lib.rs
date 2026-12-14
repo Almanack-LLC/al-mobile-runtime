@@ -34,9 +34,10 @@ impl NodeHost {
         blocking(read_blocking).await.map_err(|e| format!("node-host: {e}"))?
     }
 
-    /// Sends one NDJSON line (<= 64 KiB, no embedded newlines) to Node.
+    /// Sends one NDJSON line (<= 64 KiB, no embedded newlines) to Node in
+    /// strict submission order for the active connection.
     pub async fn write(line: String) -> Result<(), String> {
-        blocking(move || write_blocking(line)).await.map_err(|e| format!("node-host: {e}"))?
+        write_enqueued(line)
     }
 
     /// Closes the active Unix socket connection, if any.
@@ -61,7 +62,7 @@ fn read_blocking() -> Result<Option<String>, String> {
 }
 
 #[cfg(target_os = "android")]
-fn write_blocking(line: String) -> Result<(), String> {
+fn write_enqueued(line: String) -> Result<(), String> {
     android::write(line)
 }
 
@@ -86,7 +87,7 @@ fn read_blocking() -> Result<Option<String>, String> {
 }
 
 #[cfg(not(target_os = "android"))]
-fn write_blocking(_line: String) -> Result<(), String> {
+fn write_enqueued(_line: String) -> Result<(), String> {
     Err("node-host: the embedded Node runs on Android only".to_owned())
 }
 

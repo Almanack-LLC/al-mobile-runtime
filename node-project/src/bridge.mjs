@@ -95,10 +95,35 @@ export function createBridge({
 		}
 	};
 
+	// Splits `text` into valid UTF-16 chunks whose encoded JSON `out` frame
+	// never exceeds `maxFrame` UTF-8 bytes (used for both live output and attach replay).
+	const sendOut = (id, text) => {
+		if (!text) return;
+		const maxChunkChars = Math.max(1, Math.min(8192, Math.floor(maxFrame / 8)));
+		let i = 0;
+		while (i < text.length) {
+			let end = Math.min(text.length, i + maxChunkChars);
+			// Avoid splitting a UTF-16 surrogate pair
+			if (end < text.length && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) {
+				end -= 1;
+				if (end === i) end = Math.min(text.length, i + 2);
+			}
+			let slice = text.slice(i, end);
+			while (Buffer.byteLength(JSON.stringify({ t: "out", id, d: slice }), "utf8") > maxFrame && slice.length > 1) {
+				let nextLen = Math.max(1, Math.floor(slice.length / 2));
+				if (slice.charCodeAt(nextLen - 1) >= 0xd800 && slice.charCodeAt(nextLen - 1) <= 0xdbff && nextLen > 1) {
+					nextLen -= 1;
+				}
+				slice = slice.slice(0, nextLen);
+			}
+			send({ t: "out", id, d: slice });
+			i += slice.length;
+		}
+	};
+
 	const pump = async (s) => {
 		const decoder = new TextDecoder("utf-8", { fatal: false });
 		const reader = s.pty.output.getReader();
-		const chunkChars = Math.max(1, Math.floor(maxFrame / 8));
 		const emit = (text) => {
 			if (!text) return;
 			if (s.inAt) {
@@ -106,9 +131,7 @@ export function createBridge({
 				s.inAt = 0;
 			}
 			s.ring = (s.ring + text).slice(-ringChars);
-			for (let i = 0; i < text.length; i += chunkChars) {
-				send({ t: "out", id: s.id, d: text.slice(i, i + chunkChars) });
-			}
+			sendOut(s.id, text);
 		};
 		for (;;) {
 			while (client && !client.destroyed && client.writableLength > highWater) {
@@ -147,7 +170,7 @@ export function createBridge({
 				);
 			case "attach":
 				if (!s) return send({ t: "error", rid: msg.rid, code: "no_session", message: "no such session" });
-				send({ t: "out", id: s.id, d: s.ring });
+				sendOut(s.id, s.ring);
 				return send({ t: "attached", rid: msg.rid, id: s.id });
 			case "in":
 				if (!s) return send({ t: "error", id: msg.id, code: "no_session", message: "no such session" });

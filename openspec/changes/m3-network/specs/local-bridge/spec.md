@@ -16,7 +16,7 @@
 
 ### Requirement: Unix domain socket transport
 
-Node SHALL listen on an app-private Unix domain socket at `<run-dir>/bridge.sock` with permissions `0600`, and SHALL NOT bind any TCP port for the local bridge. The NSH UI SHALL communicate with Node exclusively through the `NodeHost` native module (`connect`, `read`, `write`, `close`), and `app/nsh.json` SHALL NOT require a `127.0.0.1` network capability. [decision; verified: host `node --test`, device check in M3]
+Node SHALL listen on an app-private Unix domain socket at `<run-dir>/bridge.sock` with permissions `0600`, and SHALL NOT bind any TCP port for the local bridge. The NSH UI SHALL communicate with Node exclusively through the `NodeHost` native module (`connect`, `read`, `write`, `close`), and `app/nsh.json` SHALL declare an explicit empty `"capabilities": { "network": { "http": [] } }` block so TSX has zero network grants. [decision; verified: host `node --test`, device check in M3]
 
 #### Scenario: No loopback TCP listener
 
@@ -50,7 +50,7 @@ At most one authenticated client SHALL be connected. A newly authenticated clien
 
 ### Requirement: Frames
 
-Messages SHALL be newline-delimited UTF-8 JSON (`\n`-terminated) over the Unix domain socket, each one JSON object with a type field `t`. Node SHALL accept incoming lines up to 64 KiB; a larger line closes the connection. Node SHALL ignore an authenticated line that is not valid JSON. Node SHALL send output in `out` frames of at most 8192 characters, except the replay on `attach`, which is one frame. [decision; verified: host `node --test`]
+Messages SHALL be LF-terminated (`\n`) UTF-8 JSON capped at 64 KiB UTF-8 bytes per encoded frame in both directions. Lines over 64 KiB or truncated by EOF before `\n` close the connection; invalid post-auth JSON is ignored. Both live `out` and `attach` replay SHALL be chunked at UTF-16 code-point boundaries to stay within 64 KiB. [decision; verified: host `node --test`]
 
 #### Scenario: Invalid JSON
 

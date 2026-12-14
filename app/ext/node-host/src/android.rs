@@ -10,6 +10,7 @@ use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,12 +18,13 @@ use jni::JNIEnv;
 use jni::objects::{JObject, JString};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_QUEUE_CAP: usize = 256;
 const NODE_STACK: usize = 8 * 1024 * 1024;
 const HEAP_MIB: u32 = 192;
 const BUNDLE_ASSET: &str = "nodejs-project.tar";
 const STAMP_ASSET: &str = "nodejs-project.sha256";
-const MAX_WRITE_FRAME: usize = 64 * 1024;
-const MAX_READ_FRAME: usize = 512 * 1024;
+const MAX_FRAME: usize = 64 * 1024;
 
 #[derive(Clone)]
 struct ReadyInfo {
@@ -43,13 +45,27 @@ struct Machine {
 }
 
 struct Conn {
+    id: u64,
     reader: Arc<Mutex<BufReader<UnixStream>>>,
-    writer: Arc<Mutex<UnixStream>>,
+    tx: SyncSender<String>,
+    /// Separate clone used solely for lock-free teardown even if a write is blocked.
+    shutdown_handle: UnixStream,
+}
+
+impl Conn {
+    fn teardown(&self) {
+        let _ = self.shutdown_handle.shutdown(Shutdown::Both);
+    }
+}
+
+struct ConnSlot {
+    next_id: u64,
+    active: Option<Arc<Conn>>,
 }
 
 static MACHINE: Mutex<Machine> = Mutex::new(Machine { state: State::Idle, generation: 0 });
 static CHANGED: Condvar = Condvar::new();
-static CONN: Mutex<Option<Conn>> = Mutex::new(None);
+static CONN: Mutex<ConnSlot> = Mutex::new(ConnSlot { next_id: 0, active: None });
 
 /// An attempt's failure: retryable before `node::Start` was called,
 /// permanent after.
@@ -125,88 +141,124 @@ pub fn connect() -> Result<(), String> {
         }
     };
 
-    let mut stream = UnixStream::connect(&info.socket)
+    let mut write_stream = UnixStream::connect(&info.socket)
         .map_err(|e| format!("node-host: connect {}: {e}", info.socket))?;
+    write_stream
+        .set_write_timeout(Some(WRITE_TIMEOUT))
+        .map_err(|e| format!("node-host: write timeout: {e}"))?;
     let auth = serde_json::json!({ "t": "auth", "token": info.token }).to_string();
-    stream
+    write_stream
         .write_all(auth.as_bytes())
-        .and_then(|_| stream.write_all(b"\n"))
-        .and_then(|_| stream.flush())
+        .and_then(|_| write_stream.write_all(b"\n"))
+        .and_then(|_| write_stream.flush())
         .map_err(|e| format!("node-host: auth write: {e}"))?;
 
-    let read_stream = stream.try_clone().map_err(|e| format!("node-host: clone stream: {e}"))?;
-    let next = Conn {
-        reader: Arc::new(Mutex::new(BufReader::new(read_stream))),
-        writer: Arc::new(Mutex::new(stream)),
-    };
+    let read_stream = write_stream.try_clone().map_err(|e| format!("node-host: clone read: {e}"))?;
+    let shutdown_handle = write_stream.try_clone().map_err(|e| format!("node-host: clone shutdown: {e}"))?;
+    let (tx, rx) = mpsc::sync_channel::<String>(WRITE_QUEUE_CAP);
 
-    let prev = CONN.lock().unwrap().replace(next);
+    std::thread::Builder::new()
+        .name("node-bridge-tx".to_owned())
+        .spawn(move || {
+            for line in rx {
+                if write_stream
+                    .write_all(line.as_bytes())
+                    .and_then(|_| write_stream.write_all(b"\n"))
+                    .and_then(|_| write_stream.flush())
+                    .is_err()
+                {
+                    let _ = write_stream.shutdown(Shutdown::Both);
+                    break;
+                }
+            }
+        })
+        .map_err(|e| format!("node-host: spawn writer: {e}"))?;
+
+    let prev = {
+        let mut slot = CONN.lock().unwrap();
+        slot.next_id += 1;
+        let conn = Arc::new(Conn {
+            id: slot.next_id,
+            reader: Arc::new(Mutex::new(BufReader::new(read_stream))),
+            tx,
+            shutdown_handle,
+        });
+        slot.active.replace(conn)
+    };
     if let Some(old) = prev {
-        if let Ok(w) = old.writer.lock() {
-            let _ = w.shutdown(Shutdown::Both);
-        }
+        old.teardown();
     }
     Ok(())
 }
 
+fn close_if_current(conn: &Arc<Conn>) {
+    conn.teardown();
+    let mut slot = CONN.lock().unwrap();
+    if slot.active.as_ref().is_some_and(|c| c.id == conn.id) {
+        slot.active = None;
+    }
+}
+
 pub fn read() -> Result<Option<String>, String> {
-    let reader = {
-        let guard = CONN.lock().unwrap();
-        match guard.as_ref() {
-            Some(c) => Arc::clone(&c.reader),
+    let conn = {
+        let slot = CONN.lock().unwrap();
+        match slot.active.as_ref() {
+            Some(c) => Arc::clone(c),
             None => return Ok(None),
         }
     };
 
-    let mut r = reader.lock().unwrap();
+    let mut r = conn.reader.lock().unwrap();
     let mut buf = Vec::new();
-    let mut limited = (&mut *r).take((MAX_READ_FRAME + 1) as u64);
-    let n = limited.read_until(b'\n', &mut buf).map_err(|e| format!("node-host: read: {e}"))?;
+    let mut limited = (&mut *r).take((MAX_FRAME + 1) as u64);
+    let n = limited.read_until(b'\n', &mut buf).map_err(|e| {
+        close_if_current(&conn);
+        format!("node-host: read: {e}")
+    })?;
     if n == 0 {
         return Ok(None);
     }
-    if buf.len() > MAX_READ_FRAME && !buf.ends_with(b"\n") {
-        let _ = close();
-        return Err("node-host: incoming frame exceeded limit".to_owned());
+    if !buf.ends_with(b"\n") {
+        close_if_current(&conn);
+        if buf.len() > MAX_FRAME {
+            return Err("node-host: incoming frame exceeded 64 KiB".to_owned());
+        }
+        return Err("node-host: unexpected EOF before LF".to_owned());
     }
-    if buf.ends_with(b"\n") {
-        buf.pop();
+    buf.pop(); // strip LF
+    if buf.len() > MAX_FRAME {
+        close_if_current(&conn);
+        return Err("node-host: incoming frame exceeded 64 KiB".to_owned());
     }
-    if buf.ends_with(b"\r") {
-        buf.pop();
-    }
-    let text = String::from_utf8(buf).map_err(|e| format!("node-host: utf8: {e}"))?;
+    let text = String::from_utf8(buf).map_err(|e| {
+        close_if_current(&conn);
+        format!("node-host: utf8: {e}")
+    })?;
     Ok(Some(text))
 }
 
 pub fn write(line: String) -> Result<(), String> {
-    if line.len() > MAX_WRITE_FRAME {
+    if line.len() > MAX_FRAME {
         return Err("node-host: outgoing frame exceeds 64 KiB".to_owned());
     }
     if line.contains('\n') || line.contains('\r') {
         return Err("node-host: outgoing frame must not contain newlines".to_owned());
     }
-    let writer = {
-        let guard = CONN.lock().unwrap();
-        match guard.as_ref() {
-            Some(c) => Arc::clone(&c.writer),
-            None => return Err("node-host: not connected".to_owned()),
-        }
-    };
-
-    let mut w = writer.lock().unwrap();
-    w.write_all(line.as_bytes())
-        .and_then(|_| w.write_all(b"\n"))
-        .and_then(|_| w.flush())
-        .map_err(|e| format!("node-host: write: {e}"))
+    // Enqueue synchronously under the active slot so JS submission order is
+    // strictly preserved and bound to the current connection only.
+    let slot = CONN.lock().unwrap();
+    let conn = slot.active.as_ref().ok_or_else(|| "node-host: not connected".to_owned())?;
+    match conn.tx.try_send(line) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(_)) => Err("node-host: outgoing write queue full".to_owned()),
+        Err(TrySendError::Disconnected(_)) => Err("node-host: connection closed".to_owned()),
+    }
 }
 
 pub fn close() -> Result<(), String> {
-    let prev = CONN.lock().unwrap().take();
+    let prev = CONN.lock().unwrap().active.take();
     if let Some(old) = prev {
-        if let Ok(w) = old.writer.lock() {
-            let _ = w.shutdown(Shutdown::Both);
-        }
+        old.teardown();
     }
     Ok(())
 }

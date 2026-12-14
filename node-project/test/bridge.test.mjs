@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { chmodSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -290,30 +291,136 @@ test("session lifecycle, validation, client replacement, and ring replay on atta
 	}
 });
 
-test("backpressure pauses PTY reads when socket writableLength exceeds highWater", async () => {
-	const h = await setupHarness({ highWater: 1024, pollMs: 10 });
+test("multibyte live output and attach replay stay within maxFrame UTF-8 bytes without splitting surrogates", async () => {
+	const maxFrame = 256;
+	const h = await setupHarness({ maxFrame, ringChars: 2048 });
 	try {
-		const c = await h.connect();
-		c.send({ t: "auth", token: h.token });
-		await c.nextOfType("diag");
+		const c1 = await h.connect();
+		c1.send({ t: "auth", token: h.token });
+		await c1.nextOfType("diag");
 
-		c.send({ t: "open", rid: 1, cols: 80, rows: 24 });
-		await c.nextOfType("opened");
+		c1.send({ t: "open", rid: 1, cols: 80, rows: 24 });
+		await c1.nextOfType("opened");
 
-		// Verify normal streaming works under low highWater and splits chunks
-		const payload = "A".repeat(12000);
+		// 4-byte emoji + CJK + JSON-escaped control chars
+		const payload = "你好🚀\x1b[31m世界\n".repeat(40);
 		h.vm.ptys[0].push(payload);
-		let got = "";
-		while (got.length < payload.length) {
-			const msg = await c.nextOfType("out");
-			assert.ok(msg.d.length <= 8192);
-			got += msg.d;
+		let live = "";
+		while (live.length < payload.length) {
+			const msg = await c1.nextOfType("out");
+			const encodedBytes = Buffer.byteLength(JSON.stringify(msg), "utf8");
+			assert.ok(encodedBytes <= maxFrame, `live frame ${encodedBytes} > ${maxFrame}`);
+			live += msg.d;
 		}
-		assert.equal(got, payload);
-		await c.close();
+		assert.equal(live, payload);
+
+		// Reattach from second client: replay must also respect maxFrame per frame
+		const c2 = await h.connect();
+		c2.send({ t: "auth", token: h.token });
+		await c2.nextOfType("diag");
+		await c1.closePromise;
+
+		c2.send({ t: "attach", rid: 1, id: 1 });
+		let replayed = "";
+		for (;;) {
+			const msg = await c2.next();
+			if (msg.t === "attached") break;
+			assert.equal(msg.t, "out");
+			const encodedBytes = Buffer.byteLength(JSON.stringify(msg), "utf8");
+			assert.ok(encodedBytes <= maxFrame, `replay frame ${encodedBytes} > ${maxFrame}`);
+			replayed += msg.d;
+		}
+		assert.equal(replayed, payload);
+		await c2.close();
 	} finally {
 		await h.cleanup();
 	}
+});
+
+test("backpressure pauses PTY reads above highWater and resumes when drained", async () => {
+	const server = new EventEmitter();
+	const token = "a".repeat(64);
+	const bridge = { fatal: null, onFatal: [] };
+
+	let pullCount = 0;
+	let stopStream = false;
+	const output = new ReadableStream(
+		{
+			pull(controller) {
+				if (stopStream) {
+					controller.close();
+					return;
+				}
+				pullCount += 1;
+				controller.enqueue(new TextEncoder().encode(`chunk-${pullCount}\n`));
+			},
+		},
+		{ highWaterMark: 1 },
+	);
+	const fakeVm = {
+		exited: new Promise(() => {}),
+		async spawn() {
+			return {
+				output,
+				ended: new Promise(() => {}),
+				async write() {},
+				resize() {},
+				close() {},
+			};
+		},
+	};
+
+	const instance = createBridge({
+		server,
+		token,
+		bridge,
+		bootVm: async () => fakeVm,
+		checkSupport: async () => ({ ok: true, wasm: true, bigint: true, jspi: true, problems: [] }),
+		diag: { node: process.versions.node },
+		highWater: 100,
+		pollMs: 10,
+	});
+	await instance.readyPromise;
+
+	// Controlled socket whose writableLength crosses highWater on the first out frame
+	const sock = new EventEmitter();
+	sock.destroyed = false;
+	sock.writable = true;
+	sock.writableLength = 0;
+	const received = [];
+	sock.write = (line) => {
+		const msg = JSON.parse(line);
+		received.push(msg);
+		if (msg.t === "out") sock.writableLength = 200; // exceed highWater=100
+		return true;
+	};
+	sock.end = () => {
+		sock.destroyed = true;
+		sock.emit("close");
+	};
+	sock.destroy = sock.end;
+
+	server.emit("connection", sock);
+	sock.emit("data", Buffer.from(`${JSON.stringify({ t: "auth", token })}\n`));
+	sock.emit("data", Buffer.from(`${JSON.stringify({ t: "open", rid: 1, cols: 80, rows: 24 })}\n`));
+
+	// Wait until the first out frame triggers highWater
+	await new Promise((r) => setTimeout(r, 40));
+	const pausedPulls = pullCount;
+	const pausedOuts = received.filter((m) => m.t === "out").length;
+	assert.ok(pausedOuts >= 1, "expected at least one out frame before pausing");
+
+	// While writableLength > highWater, PTY reads must stay paused
+	await new Promise((r) => setTimeout(r, 60));
+	assert.equal(pullCount, pausedPulls, "PTY pullCount advanced while socket was above highWater");
+	assert.equal(received.filter((m) => m.t === "out").length, pausedOuts);
+
+	// Drain the socket: reads must resume
+	sock.writableLength = 0;
+	await new Promise((r) => setTimeout(r, 40));
+	assert.ok(pullCount > pausedPulls, "PTY pullCount did not resume after socket drained");
+	stopStream = true;
+	sock.destroy();
 });
 
 test("fatal state notifies active client and closes subsequent connections with vm.state=fatal", async () => {

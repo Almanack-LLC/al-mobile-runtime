@@ -9,5 +9,10 @@
       "features": ["debug-stdio"]
     }
   },
+  "capabilities": {
+    "network": {
+      "http": []
+    }
+  },
   "android": { "allowBackup": false }
 }
