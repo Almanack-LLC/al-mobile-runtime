@@ -19,7 +19,7 @@ use jni::objects::{JObject, JString};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const WRITE_QUEUE_CAP: usize = 256;
+const WRITE_QUEUE_CAP: usize = 1024;
 const NODE_STACK: usize = 8 * 1024 * 1024;
 const HEAP_MIB: u32 = 192;
 const BUNDLE_ASSET: &str = "nodejs-project.tar";

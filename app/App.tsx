@@ -18,7 +18,9 @@ let opening = false;
 
 const send = (msg: object) => {
   if (!connected) return;
-  NodeHost.write(JSON.stringify(msg)).catch(() => {});
+  NodeHost.write(JSON.stringify(msg)).catch((e) => {
+    if (connected) status.set(`Bridge write error: ${(e as Error)?.message ?? e}`);
+  });
 };
 
 // Opens the session once the guest is ready and the terminal has a size,

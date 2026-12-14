@@ -6,6 +6,7 @@ export const MAX_FRAME = 64 * 1024;
 export const RING_CHARS = 64 * 1024;
 export const HIGH_WATER = 1024 * 1024;
 export const MAX_SESSIONS = 8;
+const MAX_CHECKS = 64;
 
 function tokensEqual(expected, received) {
 	if (typeof received !== "string") return false;
@@ -51,6 +52,7 @@ export function createBridge({
 	const check = (name, ok, detail, ms) => {
 		const c = { name, ok, detail, ms };
 		state.checks.push(c);
+		if (state.checks.length > MAX_CHECKS) state.checks.splice(0, state.checks.length - MAX_CHECKS);
 		console.log(`[node-host] check ${JSON.stringify(c)}`);
 		send({ t: "check", ...c });
 	};
