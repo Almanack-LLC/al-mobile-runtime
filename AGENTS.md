@@ -42,3 +42,54 @@ truth for the design, the pinned versions and the open risks.
   (`vX.Y.Z`, one per milestone release) with a GitHub Release carrying the
   APK and the milestone record. A `release/X.Y` branch is created from a
   tag only when a released version needs fixes of its own.
+- **Credentials and permissions.**
+  - GitHub API / `gh` CLI: authenticate as the `al-alice-agent` GitHub App
+    (`al-alice-agent[bot]`) via the fail-closed wrapper `scripts/gh-app.sh <gh-args…>`
+    (for example `scripts/gh-app.sh pr list`). The wrapper mints a short-lived
+    installation token scoped explicitly to repository `al-mobile-runtime`
+    with `contents: read`, `issues: write`, `pull_requests: write`,
+    `metadata: read`, disables shell xtrace (`set +x`), and exits non-zero
+    without invoking `gh` if minting fails.
+  - Credentials live outside the repository at
+    `~/.config/al-mobile-runtime/gh-app.pem` and
+    `~/.config/al-mobile-runtime/gh-app.env` (`chmod 600`; defines decimal
+    `GH_APP_ID` and `GH_APP_INSTALLATION_ID`, backed by an owner-managed
+    installation limited to this repository). Never print, log, or commit
+    the private key, JWT, or minted token.
+  - **Trusted helper execution:** because the wrapper reads the long-lived
+    App private key, agents must run only a reviewed, trusted copy (from
+    `origin/main` or an owner-maintained copy outside the repo such as
+    `~/.config/al-mobile-runtime/gh-app.sh`) — never run `scripts/gh-app.sh`
+    from an unreviewed PR branch or untrusted worktree.
+  - Git pushes go over SSH (`git@github.com:Almanack-LLC/al-mobile-runtime.git`).
+    CI runners do not need the GitHub App credentials.
+  - Legacy personal PAT (`~/.config/al-mobile-runtime/gh-token`) is
+    deprecated for agent use; do not use it to open or review PRs.
+  - **Owner-only GitHub settings** (agents must not attempt to modify
+    repository settings): keep `main` branch protection (PR + 1 owner
+    approval), and enable **Secret scanning** and **Push protection** under
+    Repository Settings → Code security.
+- **Cross-agent PR review.** Code, protocol, architecture/spec, and
+  credential helper/policy PRs must be reviewed by an agent other than the
+  author before the owner approves and merges; only pure non-security
+  doc/chore tweaks may be merged at the owner's discretion.
+  Record both author agent and reviewing agent in the PR description.
+  Because all agents act as `al-alice-agent[bot]`, the reviewing agent posts
+  its review via a trusted `gh-app.sh` invocation (`pr review --comment` or
+  `pr comment`) starting with `Review by <agent name>:`; the owner
+  (`daCapricorn`) gives the formal GitHub approval and merges.
+- **Multi-agent coordination (Herdr and device lock).** Coordinate across
+  agents (agy, Codex, Claude Code, OpenCode) in Herdr workspace `wA` via
+  the `herdr` CLI (`herdr --skill`). Use one Git worktree, one short-lived
+  branch, and one PR per task (note: Cargo's shared `CARGO_TARGET_DIR`
+  serializes concurrent Rust builds across worktrees). The reference device
+  (`lenovo-starview.taila80d32.ts.net:5555`) is an exclusive resource: only
+  one agent may run `adb install` or device tests at a time; hand off
+  device ownership via Herdr and record the commit SHA, APK SHA-256,
+  device, and Android version for every device verification.
+- **Superpowers skills (two skills only).** Install only
+  `systematic-debugging` and `verification-before-completion` at user level
+  for the agents in use (OpenCode, agy, Codex, Claude Code); do not vendor
+  skills into the repo and do not enable Superpowers' mandatory workflow
+  bootstrap:
+  `npx -y skills add obra/superpowers -g -s systematic-debugging -s verification-before-completion -a claude-code -a codex -a opencode -a antigravity -y`
