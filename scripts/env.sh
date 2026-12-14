@@ -1,10 +1,32 @@
 # Sourced by the other scripts: pinned toolchain locations (docs/architecture.md section 8).
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ABI="${ABI:-armeabi-v7a}"
-export ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+HOST_OS="$(uname -s)"
+
+case "$HOST_OS" in
+  Darwin)
+    NDK_HOST_TAG="darwin-x86_64"
+    export ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+    if [ -z "${JAVA_HOME:-}" ] && [ -d "/opt/homebrew/opt/openjdk@17" ]; then
+      export JAVA_HOME="/opt/homebrew/opt/openjdk@17"
+    fi
+    ;;
+  Linux)
+    NDK_HOST_TAG="linux-x86_64"
+    export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+    ;;
+  *)
+    echo "unsupported host OS $HOST_OS" >&2
+    exit 1
+    ;;
+esac
+
 export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/27.3.13750724}"
-export JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17}"
-export PATH="$HOME/.local/bin:$JAVA_HOME/bin:$PATH"
+if [ -n "${JAVA_HOME:-}" ]; then
+  export PATH="$HOME/.local/bin:$JAVA_HOME/bin:$PATH"
+else
+  export PATH="$HOME/.local/bin:$PATH"
+fi
 VENDOR="$ROOT/vendor"
 BUILD="$ROOT/build"
 
@@ -21,7 +43,13 @@ case "$ABI" in
   *) echo "unsupported ABI $ABI" >&2; exit 1 ;;
 esac
 
-sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
 verify() { # file expected
   local got; got="$(sha256 "$1")"
   [ "$got" = "$2" ] || { echo "SHA-256 mismatch for $1: $got, expected $2" >&2; return 1; }
@@ -31,8 +59,11 @@ verify() { # file expected
 # checkout may sit on failed with truncated .rlib files.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/al-mobile-runtime/target}"
 
-# Bypass cargo wrappers (such as mise command wrappers that cache builds and
-# shim the C compiler): cc-rs must see the NDK clang NSH configures, or
-# ARM assembly (ring) is built without -march and fails.
-PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '/mise/command-wrappers/' | paste -sd: -)"
-export PATH
+# Keep mise/mr-boxington cargo caching enabled by default; pass -march=armv7-a
+# so cc-rs compiles ring's ARMv7 assembly even when CC is wrapped by a cache shim.
+# Set AL_BYPASS_MISE_WRAPPERS=1 to strip /mise/command-wrappers/ if needed.
+export CFLAGS_armv7_linux_androideabi="${CFLAGS_armv7_linux_androideabi:--march=armv7-a}"
+if [ "${AL_BYPASS_MISE_WRAPPERS:-0}" = "1" ]; then
+  PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '/mise/command-wrappers/' | paste -sd: -)"
+  export PATH
+fi

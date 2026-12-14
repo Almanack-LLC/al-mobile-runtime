@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  android-build:
+    name: Check & package Android APK (armeabi-v7a)
+    runs-on: ubuntu-latest
+    env:
+      ABI: armeabi-v7a
+      NSH_VERSION: v0.9.0
+      ANDROID_NDK_VERSION: 27.3.13750724
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure runner temp paths
+        run: |
+          echo "CARGO_TARGET_DIR=${RUNNER_TEMP}/cargo-target" >> "$GITHUB_ENV"
+          echo "OUT=${RUNNER_TEMP}/out" >> "$GITHUB_ENV"
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Setup Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install && rustc --version
+
+      - name: Setup Java & Node via mise
+        uses: jdx/mise-action@v2
+        with:
+          version: 2026.10.5
+          install_args: --yes
+
+      - name: Install NSH CLI (${{ env.NSH_VERSION }})
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="${NSH_VERSION}" sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Android NDK r27d
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.ANDROID_NDK_HOME }}
+          key: android-ndk-${{ runner.os }}-${{ env.ANDROID_NDK_VERSION }}
+
+      - name: Install Android SDK & NDK r27d
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          PKGS=("platforms;android-35" "build-tools;35.0.1")
+          if [ "${{ steps.ndk-cache.outputs.cache-hit }}" != "true" ]; then
+            PKGS+=("ndk;${ANDROID_NDK_VERSION}")
+          fi
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "${PKGS[@]}"
+
+      - name: Cache vendor downloads
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: vendor-${{ hashFiles('scripts/env.sh') }}
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ env.CARGO_TARGET_DIR }}
+          key: cargo-${{ runner.os }}-${{ env.ABI }}-${{ hashFiles('app/ext/node-host/Cargo.lock', 'mise.toml', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ env.ABI }}-
+
+      - name: Verify pinned toolchain
+        run: mise run check-env
+
+      - name: Check Rust extension (armv7-linux-androideabi)
+        run: mise run cargo-check
+
+      - name: Check NSH app (App.tsx)
+        run: mise run nsh-check
+
+      - name: Package Android APK
+        run: mise run package
+
+      - name: Record APK SHA-256 and build-tools info
+        run: |
+          APK="${OUT}/AL Mobile Runtime.apk"
+          test -f "$APK"
+          SHA="$(sha256sum "$APK" | awk '{print $1}')"
+          SIZE="$(du -h "$APK" | awk '{print $1}')"
+          BT_INSTALLED="$(ls "${ANDROID_HOME}/build-tools" | paste -sd ', ' -)"
+          {
+            echo "### Android APK (${ABI})"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Size: \`${SIZE}\`"
+            echo "- SHA-256: \`${SHA}\`"
+            echo "- Installed build-tools: \`${BT_INSTALLED}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "APK=${APK}"
+          echo "APK_SHA256=${SHA}"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: al-mobile-runtime-${{ env.ABI }}-apk
+          path: ${{ env.OUT }}/*.apk
+          retention-days: 14

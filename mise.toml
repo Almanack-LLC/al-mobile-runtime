@@ -1,0 +1,26 @@
+# Rust 1.99.1 and Android targets are pinned in rust-toolchain.toml (keeping
+# user-level mise rust wrappers such as mr-boxington intact).
+[tools]
+java = "temurin-17.0.21.1+2"
+node = "24.24.0"
+
+[tasks.check-env]
+description = "Verify pinned Android/NSH/Rust/JDK toolchain"
+run = "./scripts/check-env.sh"
+
+[tasks.cargo-check]
+description = "Type-check the Rust node-host crate for armv7-linux-androideabi"
+run = "cargo check --manifest-path app/ext/node-host/Cargo.toml --target armv7-linux-androideabi"
+
+[tasks.nsh-check]
+description = "Type-check the NSH app (App.tsx)"
+dir = "app"
+run = "nsh check App.tsx"
+
+[tasks.build-aar]
+description = "Assemble app/ext/node-host/android/node-host.aar without Gradle"
+run = "./scripts/build-aar.sh"
+
+[tasks.package]
+description = "Build the Android APK for $ABI (default armeabi-v7a)"
+run = "./scripts/package-android.sh"

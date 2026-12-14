@@ -6,7 +6,7 @@ set -euo pipefail
 source "$(dirname "$0")/env.sh"
 libnode="$("$ROOT/scripts/fetch-libnode.sh")"
 distro="$("$ROOT/scripts/fetch-distro.sh")"
-libcxx="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/lib/$NDK_TRIPLE/libc++_shared.so"
+libcxx="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$NDK_HOST_TAG/sysroot/usr/lib/$NDK_TRIPLE/libc++_shared.so"
 [ -f "$libcxx" ] || { echo "missing $libcxx" >&2; exit 1; }
 
 # The bundle: node-project's sources, its locked dependencies and the image.
@@ -28,7 +28,7 @@ cat > "$aar/AndroidManifest.xml" <<XML
     <uses-sdk android:minSdkVersion="24" />
 </manifest>
 XML
-"$JAVA_HOME/bin/jar" cf "$aar/classes.jar" -C "$BUILD/empty-classes" .
+jar cf "$aar/classes.jar" -C "$BUILD/empty-classes" .
 out="$ROOT/app/ext/node-host/android/node-host.aar"
 mkdir -p "$(dirname "$out")" && rm -f "$out"
 (cd "$aar" && zip -q -r -X "$out" AndroidManifest.xml classes.jar jni assets)
