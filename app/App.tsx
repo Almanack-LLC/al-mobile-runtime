@@ -1,16 +1,15 @@
 import { mount, signal, Text, View } from "nsh";
 import { Button, Terminal, type TerminalRef } from "nsh/base";
 import { Window } from "nsh/desktop";
-import { connect, type WebSocketConnection } from "websocket";
 import { NodeHost } from "node-host";
 
-// M2 (PoC): one terminal on a login shell in the guest, over the local
-// bridge (docs/architecture.md section 6).
+// Terminal on a login shell in the guest, over the Unix-socket local bridge
+// (openspec/specs/local-bridge/spec.md).
 
 const status = signal("Starting Node…");
 const ctrl = signal(false);
 let term: TerminalRef | undefined;
-let ws: WebSocketConnection | undefined;
+let connected = false;
 let sessionId: number | undefined;
 let size: { cols: number; rows: number } | undefined;
 let vmReady = false;
@@ -18,7 +17,10 @@ let rid = 0;
 let opening = false;
 
 const send = (msg: object) => {
-  ws?.write(JSON.stringify(msg)).catch(() => {});
+  if (!connected) return;
+  NodeHost.write(JSON.stringify(msg)).catch((e) => {
+    if (connected) status.set(`Bridge write error: ${(e as Error)?.message ?? e}`);
+  });
 };
 
 // Opens the session once the guest is ready and the terminal has a size,
@@ -102,26 +104,25 @@ function onMessage(msg: any) {
 }
 
 async function run() {
-  let info: { port: number; token: string };
   try {
-    info = JSON.parse(await NodeHost.start());
+    await NodeHost.start();
   } catch (e) {
     status.set(`Node failed to start: ${(e as Error)?.message ?? e}`);
     return;
   }
   for (;;) {
     try {
-      ws = await connect(`ws://127.0.0.1:${info.port}/`, {
-        headers: { Authorization: `Bearer ${info.token}` },
-      });
-      for (let raw; (raw = await ws.read()) !== null; ) {
-        onMessage(JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw)));
+      await NodeHost.connect();
+      connected = true;
+      for (let raw; (raw = await NodeHost.read()) !== null; ) {
+        onMessage(JSON.parse(raw));
       }
     } catch (e) {
       status.set(`Bridge: ${(e as Error)?.message ?? e}; reconnecting`);
     }
-    ws = undefined;
+    connected = false;
     opening = false;
+    await NodeHost.close().catch(() => {});
     await new Promise((r) => setTimeout(r, 1000));
   }
 }

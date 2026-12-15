@@ -11,7 +11,7 @@
   },
   "capabilities": {
     "network": {
-      "http": [{ "host": "127.0.0.1", "methods": ["GET"], "schemes": ["ws"] }]
+      "http": []
     }
   },
   "android": { "allowBackup": false }

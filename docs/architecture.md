@@ -576,7 +576,7 @@ can be revisited if nodejs-mobile, NSH or unkernel change.
 | R5 | APK size: `libnode.so` 87 MB uncompressed plus unkernel 13 MB plus image | known | Measure at M1; consider an App Bundle (`--format aab`), `lite` |
 | R6 | Memory: V8 heap + guest memory (no balloon) under the low-memory killer | unverified | M1 measurements; heap flag; smaller `memoryMiB` |
 | R7 | Background execution: Android freezing or killing Node | known | M5 foreground service |
-| R8 | NSH native WebSocket and Android's cleartext policy | works on Android 8.1, where the policy does not apply; unverified on Android 9+ | M2; Unix socket fallback |
+| R8 | NSH native WebSocket and Android's cleartext policy | **mitigated** (`docs/milestones/m3.md`): loopback TCP replaced by app-private Unix socket `bridge.sock` bridged through `ext/node-host` | Closed in M3 PR A |
 | R9 | Does NSH write to stdout/stderr (affected by our `dup2`)? | verified: NSH logs to logcat (tag `nsh`) and still appears | M0 |
 | R10 | `worker_threads` / SMP under nodejs-mobile | unverified | After M1, optional |
 | R11 | Is `/proc/sysrq-trigger` available in unkernel to induce a guest panic? | verified: `echo c > /proc/sysrq-trigger` → `exited {kind:"panic"}` | — |
