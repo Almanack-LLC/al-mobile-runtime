@@ -10,7 +10,7 @@ use std::{
 };
 
 mod smoke_module {
-    include!("build/smoke_module.rs");
+    include!("fixtures/smoke_module.rs");
 }
 
 fn main() {
@@ -20,7 +20,7 @@ fn main() {
     let pins = Pins::read(&root.join("scripts/env.sh"));
 
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=build/smoke_module.rs");
+    println!("cargo:rerun-if-changed=fixtures/smoke_module.rs");
     println!("cargo:rerun-if-changed=c");
     println!("cargo:rerun-if-changed=patches");
     println!("cargo:rerun-if-changed=audit");
