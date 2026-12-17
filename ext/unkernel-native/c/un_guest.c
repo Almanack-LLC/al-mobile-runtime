@@ -44,9 +44,11 @@ struct UnGuest {
     const char* message;
     size_t live;
 
-    /* Parked tasks: open addressing, keys are task IDs. */
+    /* Parked tasks: open addressing, keys are task IDs. `used` counts live
+     * entries plus tombstones; a rehash clears tombstones when it gets to
+     * half the table, so a miss never scans the whole table. */
     UnTask** slots;
-    size_t cap, count;
+    size_t cap, count, used;
 };
 
 static UnTask* const TOMBSTONE = (UnTask*)1;
@@ -79,33 +81,41 @@ static UnTask* map_take(UnGuest* g, uint64_t id) {
     return t;
 }
 
-static int map_put(UnGuest* g, UnTask* t);
+/* Inserts into a table known to have room; no tombstone check needed. */
+static void map_insert(UnGuest* g, UnTask* t) {
+    for (size_t i = hash(t->id, g->cap);; i = (i + 1) & (g->cap - 1)) {
+        if (g->slots[i] == NULL || g->slots[i] == TOMBSTONE) {
+            if (g->slots[i] == NULL) g->used++;
+            g->slots[i] = t;
+            g->count++;
+            return;
+        }
+    }
+}
 
-static int map_grow(UnGuest* g) {
+/* Rebuilds the table without tombstones: twice the size if live entries
+ * fill a quarter of it or more, else the same size. */
+static int map_rehash(UnGuest* g) {
     size_t old_cap = g->cap;
     UnTask** old = g->slots;
-    size_t cap = old_cap ? old_cap * 2 : 64;
+    size_t cap = old_cap == 0 ? 64 : (g->count + 1) * 4 > old_cap ? old_cap * 2 : old_cap;
     UnTask** slots = calloc(cap, sizeof *slots);
     if (slots == NULL) return -1;
     g->slots = slots;
     g->cap = cap;
     g->count = 0;
+    g->used = 0;
     for (size_t i = 0; i < old_cap; i++)
-        if (old[i] != NULL && old[i] != TOMBSTONE) map_put(g, old[i]);
+        if (old[i] != NULL && old[i] != TOMBSTONE) map_insert(g, old[i]);
     free(old);
     return 0;
 }
 
 /* The caller has removed any entry with the same ID. */
 static int map_put(UnGuest* g, UnTask* t) {
-    if ((g->count + 1) * 2 > g->cap && map_grow(g) != 0) return -1;
-    for (size_t i = hash(t->id, g->cap);; i = (i + 1) & (g->cap - 1)) {
-        if (g->slots[i] == NULL || g->slots[i] == TOMBSTONE) {
-            g->slots[i] = t;
-            g->count++;
-            return 0;
-        }
-    }
+    if ((g->used + 1) * 2 > g->cap && map_rehash(g) != 0) return -1;
+    map_insert(g, t);
+    return 0;
 }
 
 /* ---- fibers -------------------------------------------------------- */
@@ -296,7 +306,7 @@ int un_guest_run(UnGuest* g, un_boot_fn boot, void* boot_ctx) {
     }
     free(g->slots);
     g->slots = NULL;
-    g->cap = g->count = 0;
+    g->cap = g->count = g->used = 0;
     un_fiber_free(g->root);
     g->root = NULL;
     g->current = NULL;
@@ -317,4 +327,12 @@ size_t un_guest_live_fibers(const UnGuest* g) {
 
 size_t un_guest_parked_tasks(const UnGuest* g) {
     return g->count;
+}
+
+size_t un_guest_map_capacity(const UnGuest* g) {
+    return g->cap;
+}
+
+size_t un_guest_map_used(const UnGuest* g) {
+    return g->used;
 }

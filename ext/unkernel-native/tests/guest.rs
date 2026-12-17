@@ -152,3 +152,17 @@ fn large_frames_at_the_threshold_trap_before_the_guard_page() {
     assert!(depth > 10);
     assert!(above_guard > 0);
 }
+
+/// agy's review of PR #20: 100,000 distinct task IDs created, parked and
+/// dropped leave a tombstone each; the parked-task map rehashes before live
+/// entries plus tombstones pass half the table, and does not grow.
+#[test]
+fn tombstones_never_fill_the_parked_task_map() {
+    let r = run(12, ptr::null_mut(), 64 << 10);
+    assert_eq!(r.end, RunEnd::Returned);
+    assert_eq!(r.log.len(), 3, "{:x?}", r.log);
+    assert_eq!(r.log[0], 0, "live entries + tombstones exceeded half the table");
+    assert!(r.log[1] <= 64, "the map grew to {} slots for at most 2 parked tasks", r.log[1]);
+    assert_eq!(r.log[2], 1, "only the boot fiber is left");
+    assert_eq!(r.live, 0);
+}

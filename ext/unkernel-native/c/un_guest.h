@@ -54,5 +54,7 @@ void un_guest_request_end(UnGuest* g, int reason);
  * not counting the root; and parked tasks. */
 size_t un_guest_live_fibers(const UnGuest* g);
 size_t un_guest_parked_tasks(const UnGuest* g);
+size_t un_guest_map_capacity(const UnGuest* g);
+size_t un_guest_map_used(const UnGuest* g); /* live entries + tombstones */
 
 #endif

@@ -130,6 +130,20 @@ static void boot(void* ctx) {
         big_frame(&BIG_INSTANCE, 0);
         logv(0xBAD);
         return;
+    case 12: { /* tombstones never fill the parked-task map */
+        size_t over_half = 0, max_cap = 0;
+        for (uint64_t id = 2; id < 100002; id++) {
+            sw(1, id, 1, 0);           /* task id parks itself, boot resumes */
+            un_wasm_stack_drop(G, id); /* leaves a tombstone */
+            size_t cap = un_guest_map_capacity(G), used = un_guest_map_used(G);
+            if (cap > max_cap) max_cap = cap;
+            if (used * 2 > cap) over_half = 1;
+        }
+        logv(over_half); /* 1 if live entries + tombstones ever exceeded half the table */
+        logv(max_cap);
+        logv(un_guest_live_fibers(G));
+        return;
+    }
     case 10: /* 10,000 round trips through wasm_switch_to */
         sw(1, 2, 1, 0);
         for (int i = 0; i < 10000; i++) {
@@ -213,6 +227,10 @@ static void ret_from_fork(void* ctx, uint64_t prev, uint64_t next) {
         return;
     case 10:
         for (;;) sw(2, 1, 0, 0);
+    case 12:
+        sw(next, 1, 0, 0);
+        logv(0xBAD);
+        return;
     }
 }
 
