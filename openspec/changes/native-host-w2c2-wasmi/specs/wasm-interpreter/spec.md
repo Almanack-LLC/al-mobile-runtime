@@ -17,11 +17,11 @@ Run-time wasm SHALL be executed only by an interpreter linked into the app.
 The host SHALL NOT generate machine code or map pages executable for it, on
 iOS or Android. [decision]
 
-#### Scenario: Interpreting on an iPhone
+#### Scenario: Interpreting on each device
 
-- **GIVEN** a release-signed build on an iPhone with no debugger attached
-- **WHEN** a downloaded module runs
-- **THEN** it completes and no page is mapped executable after launch
+- **GIVEN** a test build on an iPhone with a release signature and no debugger, and on an Android arm64 device
+- **WHEN** live kwemu modules are dispatched and a downloaded module runs
+- **THEN** both complete and the `mmap`/`mprotect` wrapper records no executable request
 
 ### Requirement: kwemu JIT backend is selectable and off by default
 
@@ -40,6 +40,11 @@ platform. [decision]
 
 - **WHEN** the guest boots with `interp`
 - **THEN** `kw_host_jit_caps` returns `AVAILABLE | MEM32`, with no `TABLE`, `SHARED`, `SIMD` or chaining bits
+
+#### Scenario: Live dispatch on a device
+
+- **WHEN** a hot guest loop runs on an iPhone or an Android arm64 device with `interp`
+- **THEN** at least one module is installed and at least one call reaches it through the kernel table, and with `off` no compile call happens
 
 ### Requirement: kwemu modules run on the kernel memory
 
@@ -61,20 +66,35 @@ module that imports anything other than `env.memory` SHALL be rejected with
 
 ### Requirement: kwemu install and free protocol
 
-With `interp`, a successful compile SHALL install the module's `f` into the
-requested table slot and return 0, 1 or 2. A WARM flag SHALL call `f` once
-with zero arguments before returning. `kw_host_jit_free(slot)` SHALL restore
-the slot's original entry and release the module. [unverified]
+With `interp`, compile SHALL validate the slot and byte range as the pinned JS
+host does, instantiate the module, run WARM if set, then publish `f` into the
+slot and return 0, 1 or 2. Free SHALL restore the slot's original entry at
+once; the module's memory MAY be reclaimed later. [unverified]
 
 #### Scenario: Install, call, free
 
 - **WHEN** a module is compiled into slot S, called through S, and then S is freed
 - **THEN** the call runs the interpreted `f`, and after free a call through S reaches the original function
 
+#### Scenario: Replace then free
+
+- **WHEN** slot S receives module A, then module B, then is freed
+- **THEN** S holds the entry it had before A
+
+#### Scenario: WARM fails
+
+- **WHEN** a module traps during its WARM call
+- **THEN** compile returns -1 and S keeps the entry it had before the call
+
+#### Scenario: Bad slot or range
+
+- **WHEN** compile gets slot 0, a slot beyond the table, a length of 0 or above 1 MiB, or a range outside memory
+- **THEN** it returns -1 and the table is unchanged
+
 #### Scenario: Long run does not leak
 
-- **WHEN** a workload compiles and frees modules for 30 minutes
-- **THEN** the interpreter's memory returns to within a recorded bound of its starting size
+- **WHEN** a workload compiles and frees modules for 30 minutes, across several reclamation rounds
+- **THEN** interpreter memory stays under a bound fixed before the test, live slots keep working through each round, and the guest memory buffer is the same buffer throughout
 
 ### Requirement: Invalid kwemu modules fail safely
 
@@ -100,10 +120,11 @@ trap SHALL NOT be undone, and the block SHALL NOT be re-run. [decision]
 
 ### Requirement: Downloaded modules are isolated
 
-A downloaded module SHALL run in its own interpreter instance with its own
-memory. It SHALL NOT access the kernel memory, the kernel's table or host
-functions that were not granted to it. Its memory, run time and call depth
-SHALL be limited by host settings. [decision]
+A downloaded module SHALL run in its own interpreter instance and memory,
+off the kernel thread. It SHALL NOT reach the kernel memory, the kernel's
+table or ungranted host functions. Input size, memory, tables, instances,
+call depth, fuel and wall-clock time SHALL be limited by host settings.
+[decision]
 
 #### Scenario: Import not granted
 
@@ -113,7 +134,17 @@ SHALL be limited by host settings. [decision]
 #### Scenario: Runaway module
 
 - **WHEN** a downloaded module loops forever
-- **THEN** it is stopped when its run-time limit is reached, and the guest and app keep running
+- **THEN** it is stopped when its fuel or wall-clock limit is reached, and the guest and app keep running
+
+#### Scenario: Oversized input
+
+- **WHEN** the app passes module bytes above the input size limit
+- **THEN** loading fails before validation starts
+
+#### Scenario: Granted host function is bounded
+
+- **WHEN** a module calls a granted host function repeatedly in a loop
+- **THEN** each call finishes within that function's documented bound and the deadline still stops the module
 
 ### Requirement: Same interpreter on both platforms
 

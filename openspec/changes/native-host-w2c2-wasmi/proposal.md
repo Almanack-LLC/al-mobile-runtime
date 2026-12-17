@@ -5,8 +5,9 @@
 unkernel runs today inside an embedded Node.js (nodejs-mobile, `libnode.so`
 87 MB uncompressed). That host cannot work on iOS: third-party apps get no
 JIT, so V8 runs jitless there with no native WebAssembly, and a wasm
-interpreter would run the whole kernel about 9 to 16 times slower than V8
-TurboFan (wasm.fyi, Apple M4 Max). The owner wants one host for iOS and
+interpreter would run the whole kernel slowly: in the wasm.fyi benchmark
+suite on an Apple M4 Max, the fastest interpreters take 9 to 16 times the
+time of V8 TurboFan. The owner wants one host for iOS and
 Android without Node (direction given 2026-12-17). The kernel must
 run as native code, and any wasm obtained at run time (kwemu's JIT modules,
 downloaded wasm) must run in an interpreter.
@@ -61,15 +62,15 @@ Milestone: **N1 (native host, iOS first, then Android)**, a new row in
 `docs/architecture.md` section 12. It runs alongside M3 to M5 and does not
 block them. The owner set the order on 2026-12-17: iOS first, then
 Android arm64. N1 is measurement-only, with no pass thresholds: the first
-goal is to get it running. The Android app keeps the Node host until N1's
-Android gate passes; switching the app over is a later change.
+goal is to get it running. The Android app keeps the Node host through N1;
+switching it over is a later change.
 
 Out of scope:
 - integrating the host into the NSH app UI on Android or iOS (a later change,
   once the gates pass; NSH's iOS support has not been checked);
 - removing nodejs-mobile from the Android app;
-- App Store submission, guideline 2.5.2 review and GPL distribution (owner
-  item O5);
+- App Store submission and guideline 2.5.2 review (owner item O6), and GPL
+  distribution (owner item O5);
 - a JIT backend for kwemu modules on Android (Cranelift or Winch, arm64 only);
 - a dedicated interpreter for kwemu's output;
 - SMP (`unkernel.kernel.smp.kwpatch`) and snapshots (`wasm_snapshot_point`

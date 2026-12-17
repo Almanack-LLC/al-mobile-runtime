@@ -34,7 +34,7 @@ truth for the design, the pinned versions and the open risks.
   into the signed app, kernel tasks on fibers, and wasmi for wasm obtained at
   run time (`openspec/changes/native-host-w2c2-wasmi`; owner decision
   2026-12-17). iOS comes first, then Android arm64. The Android app keeps
-  the Node host until N1's Android gate passes. Never make the iOS build map
+  the Node host through N1 and until a later migration change. Never make the iOS build map
   memory executable at run time.
 - The reference device is reached over network adb through Tailscale:
   `adb connect lenovo-starview.taila80d32.ts.net:5555`.

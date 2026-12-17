@@ -22,9 +22,15 @@ created at run time. [decision]
 
 #### Scenario: iPhone without JIT entitlement
 
-- **GIVEN** a release-signed build installed on an iPhone with no debugger attached
-- **WHEN** the guest boots
-- **THEN** the kernel runs and no page is mapped executable after launch
+- **GIVEN** a release-signed build installed on an iPhone with no debugger attached, whose entitlements include no JIT or dynamic-codesigning entitlement
+- **WHEN** the guest boots and runs a shell command
+- **THEN** the kernel runs and the test build's `mmap`/`mprotect` wrapper records no executable request
+
+#### Scenario: Android without executable requests
+
+- **GIVEN** a test build on an Android arm64 device
+- **WHEN** the guest boots and runs a shell command
+- **THEN** the `mmap`/`mprotect` wrapper records no executable request from the host
 
 #### Scenario: Pinned kernel changes
 
@@ -60,33 +66,67 @@ in its lower directories. [unverified]
 
 ### Requirement: Task switching without JSPI
 
-Every kernel task that suspends SHALL keep its own native stack, and the host
-SHALL resume it exactly where it suspended. This applies to `wasm_switch_to`,
-`poll_oneoff`, `sched_yield` and `proc_exit`. Any number of tasks MAY be
-suspended at the same time. [decision]
+`wasm_switch_to(prev, next, isNew, prevDead)` SHALL behave as in the pinned
+JS host. A new task starts in `ret_from_fork(prev, next)` on its own stack.
+A resumed task's pending `wasm_switch_to` returns `prev`. Unless `prevDead`
+is set, `prev` stays parked. Any number of tasks MAY be parked at once.
+[decision]
 
 #### Scenario: Many processes
 
 - **WHEN** the guest runs `for i in $(seq 1 200); do sh -c 'true' & done; wait`
-- **THEN** every child exits, the shell returns and no host stack is leaked afterwards
+- **THEN** every child exits, the shell returns and the number of live host stacks returns to its value before the loop
 
 #### Scenario: Dead task
 
 - **WHEN** a switch marks the previous task as dead
-- **THEN** its stack is released and never resumed
+- **THEN** that task is never resumed and its stack is released by another stack before any further guest work
+
+#### Scenario: Unknown task
+
+- **WHEN** a switch names a task that is neither new nor parked
+- **THEN** the guest ends with a reported error and the app keeps running
+
+### Requirement: Idle wait and exit
+
+`poll_oneoff` SHALL return at once when a subscription is ready. Otherwise
+it SHALL block until the earliest clock deadline, an I/O completion or a host
+wakeup, whichever comes first. `sched_yield` SHALL return success without
+switching tasks. `proc_exit` SHALL end the guest and never return.
+[decision]
+
+#### Scenario: Timer without I/O
+
+- **WHEN** the guest runs `sleep 2` with no other activity
+- **THEN** the command returns after 2 s plus at most a recorded tolerance, and the kernel thread used no CPU while it waited
+
+#### Scenario: Input wakes the idle kernel
+
+- **WHEN** the guest is idle in a shell and the app writes a line to the session
+- **THEN** the shell echoes it without waiting for a timer
 
 ### Requirement: Kernel traps are contained
 
-A wasm trap in the kernel (out-of-bounds access, unreachable, invalid indirect
-call, stack exhaustion) SHALL end the guest with a reported error. It SHALL
-NOT crash the app, corrupt another task's stack, or unwind across a
-foreign-function boundary. The app SHALL then be able to boot a new guest in
+A kernel trap SHALL end the guest with a reported error: an out-of-bounds
+access, `unreachable`, a bad indirect call, a host-import failure, or stack
+exhaustion detected before the guard page. It SHALL NOT crash the app or
+unwind across a foreign-function boundary. A new guest SHALL be bootable in
 the same process. [unverified]
 
 #### Scenario: Guest panic then reboot
 
 - **WHEN** the guest runs `echo c > /proc/sysrq-trigger`
 - **THEN** the host reports the guest as exited with kind `panic`, and a new boot in the same process passes the M1 checks
+
+#### Scenario: Deep recursion
+
+- **WHEN** kernel code recurses past the fiber's stack limit
+- **THEN** the guest ends with a stack-exhaustion trap, the app keeps running and the next boot works
+
+#### Scenario: Host import failure
+
+- **WHEN** a host import fails internally during a call
+- **THEN** the guest ends with a reported trap and no host frame is left on any parked stack
 
 ### Requirement: Memory bounds checked
 
@@ -125,8 +165,9 @@ The interface SHALL be the same on iOS and Android. [unverified]
 ### Requirement: Guest network only through Wisp
 
 When the network is enabled, guest TCP connections SHALL go only through a
-Wisp v1 connection to the configured server proxy. The host SHALL have no
-direct socket backend for the guest. When no proxy is configured, the guest
+Wisp v1 connection to the configured server proxy, with the configured
+credential. Guest DNS SHALL be resolved through the same proxy. There SHALL be
+no direct socket backend. With no proxy, or a rejected credential, the guest
 SHALL have no network. [decision]
 
 #### Scenario: Hermetic boot
@@ -136,8 +177,13 @@ SHALL have no network. [decision]
 
 #### Scenario: Through the proxy
 
-- **WHEN** a Wisp test server is configured and the guest runs `wget` against an address it allows
-- **THEN** the download succeeds and the test server logs the stream
+- **WHEN** a Wisp test server is configured and the guest runs `wget` against a hostname it allows
+- **THEN** the name resolves through the proxy, the download succeeds and the test server logs the stream
+
+#### Scenario: Rejected credential
+
+- **WHEN** the configured credential is wrong and the guest runs `wget -T 5` against an allowed hostname
+- **THEN** the command fails, the host reports the rejection, and the host opens no connection other than the rejected handshake
 
 ### Requirement: Absent devices
 

@@ -5,10 +5,10 @@ Gates:
 - G2: desktop boot.
 - G3: iPhone boot.
 - G4: Android arm64 boot.
+- G5: `off` vs `interp`.
 
 Order set by the owner on 2026-12-17: iOS first, then Android. N1 is
 measurement-only: no pass thresholds until it runs.
-- G5: `off` vs `interp`.
 
 A failed gate stops the change. Record what failed in
 `docs/milestones/n1.md` and ask the owner before going on.
@@ -16,90 +16,141 @@ A failed gate stops the change. Record what failed in
 ## 1. Docs and pins
 
 - [x] 1.1 Add milestone N1 to `docs/architecture.md` section 12, with the gates above as its "done when". Rewrite section 11 (iOS) to point to this change. In `AGENTS.md`, replace "iOS is out of scope" with the N1 scope. Done in the proposal PR. Verify: `openspec validate native-host-w2c2-wasmi --strict` passes and the docs link to the change.
-- [ ] 1.2 Add section 13.1 risks to `docs/architecture.md`:
-  - R14: w2c2 translates the pinned kernel;
-  - R15: fiber task switching;
-  - R16: Android performance without V8 JIT;
-  - R17: wasmi reclamation.
-  Also add owner item O6 (App Store 2.5.2). Verify: every risk links to its gate.
-- [ ] 1.3 Pin w2c2 (commit) and wasmi (version) in section 8, and extend `scripts/check-env.sh` to check them. Verify: `scripts/check-env.sh` fails with a wrong w2c2 commit and passes with the pinned one.
+- [ ] 1.2 Add risks R14–R17 to `docs/architecture.md` section 13.1, each linked to its gate:
+  - R14: w2c2 translates the pinned kernel (G1);
+  - R15: fiber task switching and stack exhaustion (G2);
+  - R16: Android performance without V8's JIT (G4);
+  - R17: the shared-memory API in wasmi and bounded reclamation (G5).
+  Add owner item O6 (App Store guideline 2.5.2 for downloaded wasm) next to O5 (licenses). Verify: every risk names its gate.
+- [ ] 1.3 Pin w2c2 (commit) and wasmi (version) in section 8, next to the `unkernel.wasm` SHA-256 already recorded there. Extend `scripts/check-env.sh` to check all three. Verify: the script fails for a wrong w2c2 commit or a wrong kernel hash, and passes with the pins.
 
 ## 2. G1: translate, compile, link (macOS)
 
-- [ ] 2.1 Create `ext/unkernel-native`. Its `build.rs` checks the SHA-256 of the vendored `unkernel.wasm` against section 8, runs the pinned w2c2 into `OUT_DIR` with split output and runtime checks on, and compiles the result. Verify: a wrong hash fails the build; a clean build succeeds and its time and text size are recorded in `docs/milestones/n1.md`.
-- [ ] 2.2 Check what w2c2 produced against the binary:
-  - all 84 imports are present as C symbols;
-  - the 9 exports are present;
-  - the table has 8,827 slots, and `call_indirect` checks types;
+- [ ] 2.1 Create `ext/unkernel-native`. Its `build.rs` checks the kernel's SHA-256, runs the pinned w2c2 into `OUT_DIR` with split output and runtime checks on, and compiles the result. Verify: a wrong hash fails the build; a clean build succeeds; build time and text size are recorded in `docs/milestones/n1.md`.
+- [ ] 2.2 Add a linked smoke test built with the same pipeline and checks (design D1):
   - the start function runs;
+  - host and generated code see each other's writes at the same memory offsets;
+  - a `call_indirect` with the wrong type traps;
+  - the overlong `call_indirect` encoding and multivalue work;
   - the generated C has no static mutable state.
-  Verify: a test enumerates the imports and exports from the wasm and from the C symbols and diffs them. If w2c2 fails any item, switch to WABT wasm2c per design D1, record why, and repeat 2.1–2.2.
-- [ ] 2.3 Write the generated C-to-Rust import shim, with every Rust entry point wrapped in a panic guard that turns a panic into a kernel trap. Verify: a unit test whose import panics ends with a reported trap and no abort.
+  Verify: the test passes on macOS. If w2c2 fails, record why, build the wasm2c runtime adapter (memory, table entries, traps), and repeat 2.1–2.2.
+- [ ] 2.3 Confirm or add a stack-depth or stack-pointer check at function entry in the generated code (design D4). Verify: a test module that recurses without limit traps through the normal path, not at the guard page.
+- [ ] 2.4 Write the C import layer and the Rust boundary (design D2): every import is C; Rust runs under `catch_unwind` and returns a status; only C performs a trap or an exit. Verify: a test whose Rust import panics ends with a reported trap, and a test that inspects parked fibers finds no Rust frame on them.
+- [ ] 2.5 Add the executable-memory build check (design D10): the single platform mapping function, and the symbol audit of the final binaries. Verify: a deliberate `mprotect(PROT_EXEC)` added in a test branch fails the check.
 
-## 3. Fibers and traps
+## 3. Fibers, idle wait and traps
 
-- [ ] 3.1 Implement the fiber layer (design D3): guard-paged stacks and an aarch64 switch, or `corosensei` if it builds for `aarch64-apple-ios` and `aarch64-linux-android`. Record which one was chosen and why. Verify: unit tests on macOS arm64 for create, switch, a dead-task free, 10,000 switches without leaks (RSS stable), and a guard-page hit reported as an error.
-- [ ] 3.2 Implement `wasm_switch_to`, `poll_oneoff`, `sched_yield` and `proc_exit` on fibers, and stub `wasm_snapshot_point` to a no-op. Verify: unit tests with a fake kernel module that forks, switches and exits tasks in the same order unkernel does.
-- [ ] 3.3 Implement trap handling (design D4): record the reason, return to the root context, release the guest's fibers, then allow a new boot. Verify: tests for an out-of-bounds load, an `unreachable`, a bad `call_indirect` and a stack overflow each report the matching reason, and a second boot in the same process works.
+- [ ] 3.1 Implement the fiber layer (design D3): guard-paged stacks and an aarch64 switch, or `corosensei` if it builds for `aarch64-apple-ios` and `aarch64-linux-android`. Record the choice and why. Verify: unit tests on macOS arm64 for create, switch, 10,000 switches with stable RSS, and freeing a dead stack from another stack.
+- [ ] 3.2 Implement `wasm_switch_to` as in the pinned JS host. Verify: with a fake kernel module, tests show that
+  - a new task starts in `ret_from_fork(prev, next)`;
+  - a resumed task's switch returns `prev`;
+  - a dead task is never resumed and its stack is freed before further guest work;
+  - an unknown task ends the guest;
+  - a switch while the guest is ending goes to the root context.
+- [ ] 3.3 Implement `poll_oneoff`, `sched_yield` and `proc_exit` (design D3). Verify these cases:
+  - a ready subscription returns at once;
+  - a clock-only wait returns on time with no I/O;
+  - an I/O completion and a host wakeup each end a wait early;
+  - `sched_yield` drains the queues without switching;
+  - `proc_exit` never returns;
+  - the kernel thread's CPU time during a 2 s idle wait is recorded.
+- [ ] 3.4 Implement trap handling (design D4). Verify: an out-of-bounds load, an `unreachable`, a bad `call_indirect`, a host-import failure and deep recursion each report their reason; all fibers are released; a second boot in the same process works.
 
 ## 4. Devices and app API
 
 - [ ] 4.1 Port console/serial, clocks, random and the WASI fd calls from the pinned JS host. Verify: the kernel boot log on the desktop matches Node's up to timestamps.
-- [ ] 4.2 Port the block devices: read-only erofs from the bundled image plus the in-memory overlay. Verify: the image hash is unchanged after a guest write; after a reboot the write is gone.
-- [ ] 4.3 Port the vsock guest agent (`spawn`, `exec`, pty, resize, exit status). Verify: a test runs `/bin/sh -l` in an 80x24 pty, resizes it to 100x30, and reads `30 100` from `stty size`.
-- [ ] 4.4 Make fb, usb, input, camera, bt, sound and shm report absent. Verify: the guest boots, and no `/dev/fb*` exists.
-- [ ] 4.5 Expose the C-ABI app API (design D9) and build the `unkernel-native` macOS CLI on it. Verify: `unkernel-native run -- uname -a` prints `aarch64`.
+- [ ] 4.2 Port the block devices: read-only erofs from the bundled image, plus the in-memory overlay. Verify: the image hash is unchanged after a guest write, and after a reboot the write is gone.
+- [ ] 4.3 Port the vsock guest agent (`spawn`, `exec`, pty, resize, exit status). Verify: `/bin/sh -l` in an 80x24 pty, resized to 100x30, prints `30 100` for `stty size`.
+- [ ] 4.4 Make fb, usb, input, camera, bt, sound and shm report absent. Verify: the guest boots and no `/dev/fb*` exists.
+- [ ] 4.5 Expose the C-ABI app API (design D9) and build the `unkernel-native` macOS CLI on it. Verify: `unkernel-native run -- uname -a` prints `aarch64`, and a line written to an idle shell echoes without waiting for a timer.
 
 ## 5. G2: desktop boot and differential tests
 
 - [ ] 5.1 Run the M1 checks on macOS arm64 with the JIT backend `off`. Verify: `uname -a`, `/etc/alpine-release` = `3.24.4` and the overlay root pass, and are recorded in `docs/milestones/n1.md`.
-- [ ] 5.2 Add a differential suite: a fixed guest command list run on the native CLI and on Node 24 with the same kernel and image, comparing exit codes and normalized output. Verify: the suite passes, and runs in CI on macOS.
-- [ ] 5.3 Measure against the Node host on the same Mac: boot to ready, `seq 100000 | sort -r`, gzip of a 10 MB file, `sha256sum`, RSS, and the overhead of bounds checks (checks on vs off, desktop only). Verify: the numbers are recorded in `docs/milestones/n1.md`. Set fiber stack size from the measured maximum depth.
-- [ ] 5.4 Run the 200-process fork scenario and `echo c > /proc/sysrq-trigger` followed by a reboot. Verify: both pass the spec scenarios.
+- [ ] 5.2 Add the differential suite: a fixed guest command list run on the native CLI and on Node 24, with the same kernel and image, comparing exit codes and normalized output. Verify: the suite passes and runs in CI on macOS.
+- [ ] 5.3 Measure the native host against the Node host on the same Mac:
+  - boot to ready;
+  - `seq 100000 | sort -r`;
+  - gzip of a 10 MB file;
+  - `sha256sum`;
+  - RSS;
+  - the cost of bounds checks, on vs off (desktop only).
+  Verify: the numbers are recorded, and the fiber stack size is set from the measured maximum depth.
+- [ ] 5.4 Run the 200-process scenario, `sleep 2` and `echo c > /proc/sysrq-trigger` followed by a reboot. Verify: each passes its spec scenario.
 
 ## 6. Network through Wisp
 
-- [ ] 6.1 Implement virtio-net with a userspace TCP/IP stack and Wisp v1 streams to a configured proxy, using the authentication from the M3 design. Do not add a direct-socket backend. Verify: with no proxy, `wget -T 5` fails and the host opens no socket; with the M3 Wisp test server, `wget` succeeds and the server logs the stream.
+- [ ] 6.1 Implement virtio-net with `smoltcp` at the JS host's addresses, and forward TCP streams and DNS through Wisp v1 with the M3 credential (design D8). Add no direct-socket backend. Verify against the M3 Wisp test server:
+  - with no proxy, `wget -T 5` fails and the host opens no socket;
+  - with a valid credential, `wget` against an allowed hostname resolves and succeeds;
+  - with a wrong credential, it fails, the rejection is reported, and only the rejected handshake is seen.
 
 ## 7. G3: iPhone
 
-- [ ] 7.1 Build an XCFramework and a minimal SwiftUI test app (one console view). Sign it with a development profile and install it on an iPhone. Run without a debugger attached. Verify: the M1 checks pass, and the record names the iPhone model, iOS version, commit SHA and app build.
-- [ ] 7.2 Repeat with a release (ad hoc or TestFlight) signature. Check that no page is mapped executable after launch: look up executable regions in the process with `vm_region` from inside the test app, before and after boot. Verify: the region list does not change, and the result is recorded.
-- [ ] 7.3 Repeat the 5.3 measurements and the 200-process scenario on the iPhone, and record the RSS peak and any jetsam event. Verify: recorded in `docs/milestones/n1.md`.
+- [ ] 7.1 Build an XCFramework and a minimal SwiftUI test app (one console view). Install it on an iPhone with a development signature, and run it without a debugger attached. Verify: the M1 checks pass, and the record names the iPhone model, iOS version, commit SHA and app build.
+- [ ] 7.2 Repeat with a release signature (ad hoc or TestFlight). Run the D10 checks: `codesign -d --entitlements` shows no JIT or dynamic-codesigning entitlement, and the wrapped `mmap`/`mprotect` log no executable request during boot. Verify: both results are recorded.
+- [ ] 7.3 On the iPhone, run the 5.3 measurements, the 200-process scenario, `sleep 2`, deep recursion, and panic-and-reboot. Record the RSS peak and any jetsam event. Verify: recorded in `docs/milestones/n1.md`.
 
 ## 8. G4: Android arm64
 
-- [ ] 8.1 Build the arm64 executable with the pinned NDK and run the M1 checks and the differential command list over `adb shell`. Verify: the record names the device, Android version, commit SHA and binary SHA-256.
-- [ ] 8.2 Build a minimal APK that links the library and boots the guest in-app. Repeat the M1 checks and the 5.3 measurements, against the Node host APK on the same device. Verify: recorded in `docs/milestones/n1.md`.
+- [ ] 8.1 Build the arm64 executable with the pinned NDK, and run the M1 checks and the differential command list over `adb shell`. Verify: the record names the device, Android version, commit SHA and binary SHA-256.
+- [ ] 8.2 Build a minimal APK that links the library and boots the guest in-app. Repeat the M1 checks, the 5.3 measurements, deep recursion and panic-and-reboot, against the Node host APK on the same device. Run the D10 runtime check with `-Wl,--wrap`. Verify: recorded in `docs/milestones/n1.md`.
 
 ## 9. wasmi: kwemu backend and downloaded modules
 
-- [ ] 9.1 On the desktop, with Node and V8, capture real kwemu modules under `AVAILABLE | MEM32`: hot integer, memory-access and hand-back blocks. Store their bytes, inputs, return values and memory diffs as test vectors (small files, not binaries over 1 MB). Verify: at least 100 modules are captured, and each replays to the same result on V8.
-- [ ] 9.2 Implement the `interp` backend (design D6):
-  - validation and rejection of any import but `env.memory`;
-  - the `Memory::new_static` view of the kernel memory;
-  - the trampoline pool;
-  - WARM, `free`, the cost hint;
-  - the `Store` rebuild.
-  Verify: the 9.1 vectors match on macOS, and unit tests cover a corrupt module, an `env.table` import, pool exhaustion and a trap inside a module.
-- [ ] 9.3 Implement downloaded modules (design D7): separate `Store`, granted imports, fuel and memory limits. Verify: tests for an ungranted import (the error names it), an infinite loop stopped by fuel, and a memory limit.
-- [ ] 9.4 Run the 9.1 vectors and the downloaded-module tests on the iPhone, then the Android arm64 device. Verify: results match the desktop; recorded per device.
+- [ ] 9.1 On the desktop with Node and V8, capture real kwemu modules under `AVAILABLE | MEM32`: hot integer, memory-access and hand-back blocks. Store their bytes, inputs, return values and memory diffs as small test vectors. Verify: at least 100 modules are captured, and each replays to the same result on V8.
+- [ ] 9.2 Resolve how wasmi accesses guest memory (design D5, R17), in this order:
+  1. a raw-pointer memory API in wasmi;
+  2. a vendored patch adding one;
+  3. `new_static` with a written safety argument reviewed by another agent.
+  Verify: the choice and the review are recorded, and a test shows a write from C and a write from wasmi are each visible to the other at the same offset.
+- [ ] 9.3 Implement the compile transaction, `free` and the trampoline pool (design D6). Verify against the 9.1 vectors on macOS, plus unit tests for:
+  - bad slot or range;
+  - an `env.table` import;
+  - a corrupt module;
+  - a failed WARM, which leaves the slot unchanged;
+  - replace then free, which restores the original entry;
+  - pool exhaustion;
+  - a trap during a later dispatch, which ends the guest.
+- [ ] 9.4 Implement reclamation by engine generation (design D6). Verify with a test that forces several rebuilds:
+  - the buffer is the same one throughout;
+  - live slots keep working;
+  - memory stays under a bound fixed before the test;
+  - a rebuild that cannot complete makes compile refuse with -1.
+- [ ] 9.5 Implement downloaded modules (design D7). Verify with tests for:
+  - an ungranted import, whose error names it;
+  - input above the size limit;
+  - an infinite loop stopped by fuel;
+  - a module stopped by the wall-clock deadline;
+  - a memory limit;
+  - a granted host function that stays within its documented bound;
+  - modules running on the worker thread, never on the kernel thread.
+- [ ] 9.6 On the iPhone, then the Android arm64 device, run the 9.1 vectors, the 9.5 tests and a live `interp` guest workload. Verify:
+  - results match the desktop;
+  - at least one live install and dispatch through the kernel table happen with `interp`, and no compile call happens with `off`;
+  - the D10 wrapper logs no executable request during live dispatch or the downloaded-module run.
+  Results are recorded per device.
 
 ## 10. G5: `off` vs `interp`
 
-- [ ] 10.1 On the desktop, the iPhone and the Android arm64 device, run paired measurements of the 5.3 workloads plus an `ash` loop, once with `off` and once with `interp`. Record:
-  - compile count and hand-back count;
+- [ ] 10.1 On the desktop, the iPhone and the Android arm64 device, run paired measurements of the 5.3 workloads plus an `ash` loop, with `off` and with `interp`. Record:
+  - compile, dispatch and hand-back counts;
   - install time p50/p95;
   - peak memory;
-  - a 30-minute compile/free run and its memory before and after.
-  Verify: recorded in `docs/milestones/n1.md`. Keep `off` as the default on any platform where `interp` is not faster, and state the default per platform in the record.
-- [ ] 10.2 Update the risk rows R14–R17 to verified or disproved, with device, OS version and record references. Verify: section 13 matches the record.
+  - a 30-minute compile and free run across several reclamation rounds, with memory before and after.
+  Verify: everything is recorded, and the default (`off` unless `interp` is faster) is stated per platform.
+- [ ] 10.2 Update R14–R17 to verified or disproved, with device, OS version and record references. Verify: section 13 matches the record.
 
 ## 11. Device check
 
 - [ ] 11.1 Final checks:
   - **iOS (first):** on an iPhone, the release-signed test app from 7.2. Record the model, iOS version and build.
   - **Android:** on an arm64 device, the in-app APK from 8.2. Record the device model, Android version, commit SHA and APK SHA-256.
-  - **On both:** run the M1 checks, the differential command list, the 200-process scenario, the panic-and-reboot scenario and the 9.1 vectors.
+  - **On both:**
+    - the M1 checks;
+    - the differential command list;
+    - the 200-process scenario, `sleep 2`, deep recursion and panic-and-reboot;
+    - the 9.1 vectors and live `interp` dispatch;
+    - the D10 executable-memory checks.
   - **Record:** `docs/milestones/n1.md`.
-  - The StarView (Android 8.1, armeabi-v7a) is not used: it cannot run arm64 code, and N1 has no armeabi-v7a target. The device lock in Herdr applies to any shared device.
+  - The StarView (Android 8.1, armeabi-v7a) is not used: it cannot run arm64 code, and N1 has no armeabi-v7a target. The Herdr device lock applies to any shared device.
