@@ -46,7 +46,7 @@ with [Native Shell (NSH)](https://nsh.dev) and packaged with `nsh package`.
 Scope of the proof of concept (PoC, M0 to M2): **Android `armeabi-v7a`**, the
 ABI of the reference device (section 13.2), which runs a 32-bit kernel and
 cannot execute arm64 code. `arm64-v8a` is added when a 64-bit device is
-available; nodejs-mobile and NSH ship both. iOS is out of scope (section 11).
+available; nodejs-mobile and NSH ship both. iOS is planned through the Node-free native host of milestone N1 (section 11); the Android app keeps the Node host through N1 and until a later migration change.
 API 26 is NSH's packaging floor, not yet a product commitment; the supported
 device range is an owner decision (section 13.2).
 
@@ -440,7 +440,7 @@ per-app memory cgroup limit applies is [unverified].
 | Dependency | Pin | Source |
 |---|---|---|
 | nodejs-mobile, PoC | digidem's `nodejs-mobile-android-24.20.0-0.zip` (`full`), SHA-256 `f5ffbaf4f2679fa9180b0758c637c2f8fc8828300f95129badf213a028fb37bb`; `bin/armeabi-v7a/libnode.so` SHA-256 `3567b0fd96dc4dff1e68226bb866b6307e427a0ea8eddca74f49eefec8043265`; `bin/arm64-v8a/libnode.so` SHA-256 `c323bf14426e3b47f252cd78b167f293cf32748c440a2d573ad84de5c5e35a84` | https://github.com/digidem/nodejs-mobile/releases/tag/v24.20.0-0. **Owner-approved for the PoC** (2026-12-12): built from the commit the Almanack fork's `v24.20.0-0` tag points to. The fork has published no release; its own pipeline (Actions → "Cut release", BrowserStack gate, fork `docs/RELEASING.md`) is out of PoC scope |
-| unkernel | npm `unkernel@0.3.0-261208-e33fa0c` (`dist/unkernel.wasm`, 13,323,399 bytes; zero runtime dependencies), locked in `node-project/package-lock.json` | npm |
+| unkernel | npm `unkernel@0.3.0-261208-e33fa0c` (`dist/unkernel.wasm`, 13,323,399 bytes, SHA-256 `d22b3b9da315ac1ac3f4553eb3df3b9f3387d5ca4d62182189722f44e3f1085e`; zero runtime dependencies), locked in `node-project/package-lock.json` | npm; file hash [verified: locked package, 2026-12-17] |
 | Alpine image | `https://github.com/pithings/unkernel/releases/download/v0.3.0-261208-e33fa0c/alpine.erofs`, 4,046,848 bytes, SHA-256 `dc82c43f120ba8e0ff9444dc80da489519c8e97fcd9c979b99630e12f297046a`, image `alpine-3.24.4-aec4c39d8fbadfdc`. Bundled in the APK, never downloaded at run time | the release's `distros.json` [verified] |
 | `ws` | 8.23.2, locked in `package-lock.json` | npm |
 | NSH CLI | **0.9.0** (tag `v0.9.0`, commit `24aaed6cad66d4456cbaae5145694dd9c1aafae0`), installed with `curl -fsSL https://nsh.dev/install.sh \| NSH_VERSION=v0.9.0 sh` (the script checks the archive's SHA-256). Not Homebrew and not `nsh update`, which follow the latest release. The running CLI selects the native runtime, so the CLI version is the pin | nsh.dev `docs/installation` [verified] |
@@ -530,14 +530,23 @@ if missing), and `--run` installs and launches on the connected device.
 [verified: nsh.dev `docs/packaging`] Building `libnode.so` itself needs
 Linux; consuming a released zip does not.
 
-## 11. iOS (out of scope, recorded for later)
+## 11. iOS and the native host (planned, N1)
 
 iOS forbids JIT for third-party apps, so nodejs-mobile runs V8 jitless on iOS.
 There it has no native WebAssembly and installs the pure-JS polywasm polyfill
 [verified: fork `docs/FAQ.md`, `docs/CHANGELOG.md`]. polywasm has no JSPI and
-would be far too slow for unkernel. An iOS version would need a different host
-(WKWebView with JSPI, iOS 27+ per the unkernel README) and is a separate
-design.
+would be far too slow for unkernel.
+
+iOS is therefore served by a Node-free native host, milestone N1 (owner
+decision, 2026-12-17; iOS first, then Android arm64). The pinned
+`unkernel.wasm` is translated to C with w2c2 and linked into the signed app.
+Kernel tasks run on fibers instead of JSPI, and wasm obtained at run time
+(kwemu JIT modules, downloaded modules) runs in the wasmi interpreter. The
+design, the alternatives rejected (WAMR AOT, Wasmtime, interpreting the whole
+kernel, WKWebView) and the gates are in
+[`openspec/changes/native-host-w2c2-wasmi`](../openspec/changes/native-host-w2c2-wasmi/).
+The Android app keeps the Node host through N1 and until a later migration
+change. [decision; unverified until N1's gates pass]
 
 ## 12. Milestones
 
@@ -562,6 +571,7 @@ can be revisited if nodejs-mobile, NSH or unkernel change.
 | M3 | Network | TCP channel replaced by the Unix socket (section 6.1); guest `wget`/`ssh` reach a test server through a Wisp proxy with device authentication |
 | M4 | Audit | Client audit stream with `seq` and hash chain reaches a test endpoint; offline buffering works; `step` events are accepted |
 | M5 | Hardening | Foreground service (an nshm `android.application` `<service>` plus permissions) so Android does not freeze Node in the background; memory caps tuned; persistent data disk |
+| N1 | Native host without Node, iOS first then Android arm64 (planned; runs alongside M3 to M5; section 11) | Gates in order, measurement-only (no pass thresholds yet, owner decision 2026-12-17): G1 w2c2 translates, compiles and links the pinned kernel; G2 M1 checks and differential tests against Node on macOS arm64; G3 M1 checks on an iPhone with a release signature and no executable memory created after launch; G4 the same on an Android arm64 device; G5 paired `off`/`interp` measurements for kwemu modules. Record: `docs/milestones/n1.md` |
 
 ## 13. Open questions and risks
 
