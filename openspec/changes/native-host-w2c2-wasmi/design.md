@@ -170,6 +170,19 @@ native host has no event loop to give way to.
    put on a pending-free list instead. That list is drained by whichever
    fiber runs next, and by the root context, before it does anything else.
 
+**`wasm_stack_drop(task)`** frees `task`'s parked fiber, if it has one, as
+the JS host's `dropStack` does. The kernel calls it for a task whose stack
+will never be resumed. A parked fiber is not running, so it is freed at
+once. (Found while implementing task 3.2; the JS host has this import.)
+
+**Where guest code runs.** All guest code runs on fibers, the kernel's
+`_start` included (the boot fiber). The kernel thread's own stack is the
+root context: it starts the boot fiber and never runs guest code. A guest
+ends (trap, exit, fatal error) by switching to the root fiber, not by a
+`longjmp` across stacks; the root then frees every fiber. A guarded call
+made on a fiber (for example a WARM call) still traps back to itself on
+the same stack first.
+
 **The other imports:**
 - **`poll_oneoff`** checks the subscriptions. If none is ready, it blocks the
   kernel thread on a condition variable. The wait ends at:
