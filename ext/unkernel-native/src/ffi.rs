@@ -37,3 +37,13 @@ unsafe extern "C" {
     pub fn un_kernel_memory(k: *mut UnKernel, size: *mut u64) -> *mut u8;
     pub fn un_kernel_run_start(k: *mut UnKernel) -> c_int;
 }
+
+// Fiber layer test harness (c/un_fiber_test.c, task 3.1).
+unsafe extern "C" {
+    pub fn un_test_rss() -> u64;
+    pub fn un_fiber_test_pingpong(rounds: u64, stack_size: usize) -> i64;
+    pub fn un_fiber_test_churn(count: u64, stack_size: usize) -> u64;
+    pub fn un_fiber_test_registers(rounds: c_int) -> c_int;
+    pub fn un_fiber_test_free_dead() -> c_int;
+    pub fn un_fiber_test_protections() -> c_int;
+}
