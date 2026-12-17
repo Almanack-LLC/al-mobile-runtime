@@ -28,7 +28,14 @@ truth for the design, the pinned versions and the open risks.
   the whole app process, and Node cannot be restarted in the same process.
 - The PoC targets **`armeabi-v7a`**: the reference device (a Lenovo
   StarView, Android 8.1, 32-bit only) cannot run arm64 code. `arm64-v8a` is
-  added when a 64-bit device is available. iOS is out of scope.
+  added when a 64-bit device is available.
+- **iOS and the native host (milestone N1).** iOS is in scope through a
+  Node-free native host: `unkernel.wasm` translated to C with w2c2 and linked
+  into the signed app, kernel tasks on fibers, and wasmi for wasm obtained at
+  run time (`openspec/changes/native-host-w2c2-wasmi`; owner decision
+  2026-12-17). iOS comes first, then Android arm64. The Android app keeps
+  the Node host until N1's Android gate passes. Never make the iOS build map
+  memory executable at run time.
 - The reference device is reached over network adb through Tailscale:
   `adb connect lenovo-starview.taila80d32.ts.net:5555`.
 - **M1 is a go/no-go gate.** If unkernel cannot boot and run the pinned

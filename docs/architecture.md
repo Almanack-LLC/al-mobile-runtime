@@ -46,7 +46,7 @@ with [Native Shell (NSH)](https://nsh.dev) and packaged with `nsh package`.
 Scope of the proof of concept (PoC, M0 to M2): **Android `armeabi-v7a`**, the
 ABI of the reference device (section 13.2), which runs a 32-bit kernel and
 cannot execute arm64 code. `arm64-v8a` is added when a 64-bit device is
-available; nodejs-mobile and NSH ship both. iOS is out of scope (section 11).
+available; nodejs-mobile and NSH ship both. iOS is served by the Node-free native host of milestone N1 (section 11).
 API 26 is NSH's packaging floor, not yet a product commitment; the supported
 device range is an owner decision (section 13.2).
 
@@ -530,14 +530,22 @@ if missing), and `--run` installs and launches on the connected device.
 [verified: nsh.dev `docs/packaging`] Building `libnode.so` itself needs
 Linux; consuming a released zip does not.
 
-## 11. iOS (out of scope, recorded for later)
+## 11. iOS and the native host (planned, N1)
 
 iOS forbids JIT for third-party apps, so nodejs-mobile runs V8 jitless on iOS.
 There it has no native WebAssembly and installs the pure-JS polywasm polyfill
 [verified: fork `docs/FAQ.md`, `docs/CHANGELOG.md`]. polywasm has no JSPI and
-would be far too slow for unkernel. An iOS version would need a different host
-(WKWebView with JSPI, iOS 27+ per the unkernel README) and is a separate
-design.
+would be far too slow for unkernel.
+
+iOS is therefore served by a Node-free native host, milestone N1 (owner
+decision, 2026-12-17; iOS first, then Android arm64). The pinned
+`unkernel.wasm` is translated to C with w2c2 and linked into the signed app.
+Kernel tasks run on fibers instead of JSPI, and wasm obtained at run time
+(kwemu JIT modules, downloaded modules) runs in the wasmi interpreter. The
+design, the alternatives rejected (WAMR AOT, Wasmtime, interpreting the whole
+kernel, WKWebView) and the gates are in
+[`openspec/changes/native-host-w2c2-wasmi`](../openspec/changes/native-host-w2c2-wasmi/).
+[decision; unverified until N1's gates pass]
 
 ## 12. Milestones
 
@@ -562,6 +570,7 @@ can be revisited if nodejs-mobile, NSH or unkernel change.
 | M3 | Network | TCP channel replaced by the Unix socket (section 6.1); guest `wget`/`ssh` reach a test server through a Wisp proxy with device authentication |
 | M4 | Audit | Client audit stream with `seq` and hash chain reaches a test endpoint; offline buffering works; `step` events are accepted |
 | M5 | Hardening | Foreground service (an nshm `android.application` `<service>` plus permissions) so Android does not freeze Node in the background; memory caps tuned; persistent data disk |
+| N1 | Native host without Node, iOS first then Android arm64 (planned; runs alongside M3 to M5; section 11) | Gates in order, measurement-only (no pass thresholds yet, owner decision 2026-12-17): G1 w2c2 translates, compiles and links the pinned kernel; G2 M1 checks and differential tests against Node on macOS arm64; G3 M1 checks on an iPhone with a release signature and no executable memory created after launch; G4 the same on an Android arm64 device; G5 paired `off`/`interp` measurements for kwemu modules. Record: `docs/milestones/n1.md` |
 
 ## 13. Open questions and risks
 
