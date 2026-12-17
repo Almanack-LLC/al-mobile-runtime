@@ -16,27 +16,27 @@ A failed gate stops the change. Record what failed in
 ## 1. Docs and pins
 
 - [x] 1.1 Add milestone N1 to `docs/architecture.md` section 12, with the gates above as its "done when". Rewrite section 11 (iOS) to point to this change. In `AGENTS.md`, replace "iOS is out of scope" with the N1 scope. Done in the proposal PR. Verify: `openspec validate native-host-w2c2-wasmi --strict` passes and the docs link to the change.
-- [ ] 1.2 Add risks R14–R17 to `docs/architecture.md` section 13.1, each linked to its gate:
+- [x] 1.2 Add risks R14–R17 to `docs/architecture.md` section 13.1, each linked to its gate:
   - R14: w2c2 translates the pinned kernel (G1);
   - R15: fiber task switching and stack exhaustion (G2);
   - R16: Android performance without V8's JIT (G4);
   - R17: the shared-memory API in wasmi and bounded reclamation (G5).
   Add owner item O6 (App Store guideline 2.5.2 for downloaded wasm) next to O5 (licenses). Verify: every risk names its gate.
-- [ ] 1.3 Pin w2c2 (commit) and wasmi (version) in section 8, next to the `unkernel.wasm` SHA-256 already recorded there. Extend `scripts/check-env.sh` to check all three. Verify: the script fails for a wrong w2c2 commit or a wrong kernel hash, and passes with the pins.
+- [x] 1.3 Pin w2c2 (commit) and wasmi (version) in section 8, next to the `unkernel.wasm` SHA-256 already recorded there. Extend `scripts/check-env.sh` to check all three (opt-in with `--n1`, so the Node APK job is unchanged). Verify: the script fails for a wrong w2c2 commit, a stale w2c2 patch stamp or a wrong kernel hash, and passes with the pins.
 
 ## 2. G1: translate, compile, link (macOS)
 
-- [ ] 2.1 Create `ext/unkernel-native`. Its `build.rs` checks the kernel's SHA-256, runs the pinned w2c2 into `OUT_DIR` with split output and runtime checks on, and compiles the result. Verify: a wrong hash fails the build; a clean build succeeds; build time and text size are recorded in `docs/milestones/n1.md`.
-- [ ] 2.2 Add a linked smoke test built with the same pipeline and checks (design D1):
+- [x] 2.1 Create `ext/unkernel-native`. Its `build.rs` checks the kernel's SHA-256, runs the pinned w2c2 into `OUT_DIR` with split output and runtime checks on, and compiles the result. Verify: a wrong hash fails the build; a clean build succeeds; build time and text size are recorded in `docs/milestones/n1.md`.
+- [x] 2.2 Add a linked smoke test built with the same pipeline and checks (design D1):
   - the start function runs;
   - host and generated code see each other's writes at the same memory offsets;
   - a `call_indirect` with the wrong type traps;
   - the overlong `call_indirect` encoding and multivalue work;
   - the generated C has no static mutable state.
   Verify: the test passes on macOS. If w2c2 fails, record why, build the wasm2c runtime adapter (memory, table entries, traps), and repeat 2.1–2.2.
-- [ ] 2.3 Confirm or add a per-fiber stack-pointer (or saved/restored depth) check at function entry in the generated code, with headroom for imports, wasmi and trap reporting (design D4). Verify: a module that recurses without limit traps through the normal path, not at the guard page; with one fiber parked deep and another exhausting its stack, only the running fiber traps and a reboot works.
+- [ ] 2.3 Confirm or add a per-fiber stack-pointer (or saved/restored depth) check at function entry in the generated code, with headroom for imports, wasmi and trap reporting (design D4). The headroom covers the largest generated frame measured from the stack pointer (the check runs after the prologue and compares the frame address), plus trap reporting. Verify: a module that recurses without limit traps through the normal path, not at the guard page; with one fiber parked deep and another exhausting its stack, only the running fiber traps and a reboot works.
 - [ ] 2.4 Write the C import layer and the Rust boundary (design D2): every import is C; Rust runs under `catch_unwind` and returns a status; only C performs a trap or an exit. Verify: a test whose Rust import panics ends with a reported trap, and a test that inspects parked fibers finds no Rust frame on them.
-- [ ] 2.5 Add the executable-memory build check (design D10): the single platform mapping function, and the object-reference audit (link map for what shipped; undefined symbols and relocations per input object) with the audited list. Verify: a deliberate `mprotect(PROT_EXEC)` in a test object fails the check.
+- [x] 2.5 Add the executable-memory build check (design D10): the single platform mapping function, and the object-reference audit (link map for what shipped; undefined symbols and relocations per input object) with the audited list. Verify: a deliberate `mprotect(PROT_EXEC)` in a test object fails the check.
 
 ## 3. Fibers, idle wait and traps
 

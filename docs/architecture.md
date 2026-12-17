@@ -440,9 +440,11 @@ per-app memory cgroup limit applies is [unverified].
 | Dependency | Pin | Source |
 |---|---|---|
 | nodejs-mobile, PoC | digidem's `nodejs-mobile-android-24.20.0-0.zip` (`full`), SHA-256 `f5ffbaf4f2679fa9180b0758c637c2f8fc8828300f95129badf213a028fb37bb`; `bin/armeabi-v7a/libnode.so` SHA-256 `3567b0fd96dc4dff1e68226bb866b6307e427a0ea8eddca74f49eefec8043265`; `bin/arm64-v8a/libnode.so` SHA-256 `c323bf14426e3b47f252cd78b167f293cf32748c440a2d573ad84de5c5e35a84` | https://github.com/digidem/nodejs-mobile/releases/tag/v24.20.0-0. **Owner-approved for the PoC** (2026-12-12): built from the commit the Almanack fork's `v24.20.0-0` tag points to. The fork has published no release; its own pipeline (Actions → "Cut release", BrowserStack gate, fork `docs/RELEASING.md`) is out of PoC scope |
-| unkernel | npm `unkernel@0.3.0-261208-e33fa0c` (`dist/unkernel.wasm`, 13,323,399 bytes, SHA-256 `d22b3b9da315ac1ac3f4553eb3df3b9f3387d5ca4d62182189722f44e3f1085e`; zero runtime dependencies), locked in `node-project/package-lock.json` | npm; file hash [verified: locked package, 2026-12-17] |
+| unkernel | npm `unkernel@0.3.0-261208-e33fa0c` (`dist/unkernel.wasm`, 13,323,399 bytes, SHA-256 `d22b3b9da315ac1ac3f4553eb3df3b9f3387d5ca4d62182189722f44e3f1085e`; zero runtime dependencies), locked in `node-project/package-lock.json` | npm; file hash [verified: locked package, 2026-12-17]. N1 extracts it with `scripts/fetch-unkernel.sh` (npm integrity of the tarball, then the file hash) |
 | Alpine image | `https://github.com/pithings/unkernel/releases/download/v0.3.0-261208-e33fa0c/alpine.erofs`, 4,046,848 bytes, SHA-256 `dc82c43f120ba8e0ff9444dc80da489519c8e97fcd9c979b99630e12f297046a`, image `alpine-3.24.4-aec4c39d8fbadfdc`. Bundled in the APK, never downloaded at run time | the release's `distros.json` [verified] |
 | `ws` | 8.23.2, locked in `package-lock.json` | npm |
+| w2c2 (N1) | commit `b0df88f5f877aed16eae32b1699c55cd0b4d2027` (2026-12-09), MIT, with this repo's patches `ext/unkernel-native/patches/w2c2-*.patch` (0001 a function-entry hook for the stack check; 0002 `const` function-export tables; 0003 a `stackLimit` field in `wasmModuleInstance`). Built by `scripts/fetch-w2c2.sh` into `vendor/w2c2` | https://github.com/turbolent/w2c2 |
+| wasmi (N1) | 2.0.6, MIT/Apache-2.0. Pinned ahead of use (tasks 9.x); `scripts/check-env.sh --n1` checks `ext/unkernel-native/Cargo.lock` once it is a dependency | crates.io |
 | NSH CLI | **0.9.0** (tag `v0.9.0`, commit `24aaed6cad66d4456cbaae5145694dd9c1aafae0`), installed with `curl -fsSL https://nsh.dev/install.sh \| NSH_VERSION=v0.9.0 sh` (the script checks the archive's SHA-256). Not Homebrew and not `nsh update`, which follow the latest release. The running CLI selects the native runtime, so the CLI version is the pin | nsh.dev `docs/installation` [verified] |
 | Rust | 1.99.1 (`rust-toolchain.toml`), targets `armv7-linux-androideabi` (PoC, `armeabi-v7a`) and `aarch64-linux-android` (later, `arm64-v8a`) | rustup |
 | JDK | 17 | |
@@ -592,6 +594,10 @@ can be revisited if nodejs-mobile, NSH or unkernel change.
 | R11 | Is `/proc/sysrq-trigger` available in unkernel to induce a guest panic? | verified: `echo c > /proc/sysrq-trigger` → `exited {kind:"panic"}` | — |
 | R13 | 32-bit app processes cannot allocate a 384 MiB wasm memory (address space) | verified on the reference device | Guest memory steps down to 256 MiB; record the limit per device |
 | R12 | CPU-bound guest work on the reference device is slow: `seq 100000 \| sort -r` took 66 s (section 15.2). The JIT tier is active on 32-bit V8 (85 blocks compiled, none failed); the device is roughly 30 times slower than the macOS arm64 host | measured inside the APK (`docs/milestones/m0-m1.md`) | Record; not a gate unless O3 says so |
+| R14 | Does w2c2 translate the pinned kernel into C that compiles, links and runs with runtime checks on? (N1, `openspec/changes/native-host-w2c2-wasmi`) | **verified on macOS arm64** (Apple M4 VM, macOS 27.2.1, 2026-12-17): the kernel instantiates, its start function runs, `linux_banner` reads "Linux version 7.3.8+", and `_start` runs until its first host import (`docs/milestones/n1.md`) | G1 |
+| R15 | Fiber task switching (`wasm_switch_to`) and stack exhaustion in the native host | partly verified: a per-function stack check traps before the guard page on macOS arm64 (G1); fiber switching unverified | G2 |
+| R16 | Android performance of the w2c2 kernel and wasmi without V8's JIT | unverified | G4 |
+| R17 | wasmi's shared-memory API (one `GuestMemory` owner, design D5) and bounded reclamation of the engine generations that hold kwemu-generated modules sharing guest memory (design D6, task 9.4) | unverified | G5 |
 
 ### 13.2 Owner items
 
@@ -601,6 +607,7 @@ can be revisited if nodejs-mobile, NSH or unkernel change.
 | O3 | **M1 thresholds**: pass numbers for boot time and RSS, or M1 as measurement-only | M1 |
 | O4 | **Server side**: who designs and runs the Wisp proxy (device auth), the recording bastion and the target-side control that rejects direct access | M3 |
 | O5 | **Licenses**: notices and source-offer obligations for the GPL-2.0 kernel and busybox (unkernel base) and the Alpine packages in the APK | Any external distribution |
+| O6 | **App Store guideline 2.5.2**: whether interpreting downloaded wasm (wasmi, N1) is acceptable for an App Store build | N1 on iOS before any App Store submission |
 
 ## 14. References
 
