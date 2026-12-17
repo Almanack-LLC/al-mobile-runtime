@@ -115,6 +115,7 @@ fn main() {
         .file(manifest.join("c/un_host.c"))
         .file(manifest.join("c/un_platform.c"))
         .file(manifest.join("c/un_smoke.c"))
+        .file(manifest.join("c/un_wait.c"))
         .file(&imports_c);
     host.compile("unkernel_host");
 

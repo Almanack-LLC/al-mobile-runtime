@@ -1,0 +1,459 @@
+/* Idle wait, yield, and exit (design D3, task 3.3). */
+#include "un_wait.h"
+
+#include <errno.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "un_host.h"
+
+#define SUB_SIZE 48u
+#define EV_SIZE 32u
+#define NS_PER_SEC 1000000000ULL
+#define STACK_SUBS_CAP 16u
+
+struct UnWaitState {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    uint32_t pending_io;
+    uint32_t pending_wakeup;
+    size_t stdin_queued;
+    int exited;
+    uint32_t exit_code;
+    UnWaitStats stats;
+    un_drain_fn drain_cb;
+    void* drain_ctx;
+};
+
+typedef struct {
+    uint64_t userdata;
+    uint8_t tag;
+    uint32_t clock_id;
+    uint64_t deadline_ns;
+    uint32_t fd;
+} ParsedSub;
+
+typedef struct {
+    uint64_t userdata;
+    uint16_t error;
+    uint8_t type;
+    uint64_t nbytes;
+} ReadyEvent;
+
+static uint64_t ts_to_ns(struct timespec ts) {
+    if (ts.tv_sec < 0) return 0;
+    return (uint64_t)ts.tv_sec * NS_PER_SEC + (uint64_t)ts.tv_nsec;
+}
+
+uint64_t un_monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts_to_ns(ts);
+}
+
+uint64_t un_realtime_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return ts_to_ns(ts);
+}
+
+uint64_t un_thread_cpu_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return ts_to_ns(ts);
+}
+
+static uint64_t clock_now_ns(uint32_t clock_id) {
+    return clock_id == UN_WASI_CLOCK_REALTIME ? un_realtime_ns() : un_monotonic_ns();
+}
+
+static uint16_t read_u16_le(const uint8_t* p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t read_u32_le(const uint8_t* p) {
+    return (uint32_t)p[0]
+        | ((uint32_t)p[1] << 8)
+        | ((uint32_t)p[2] << 16)
+        | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t read_u64_le(const uint8_t* p) {
+    return (uint64_t)read_u32_le(p) | ((uint64_t)read_u32_le(p + 4) << 32);
+}
+
+static void write_u16_le(uint8_t* p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+}
+
+static void write_u32_le(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void write_u64_le(uint8_t* p, uint64_t v) {
+    write_u32_le(p, (uint32_t)(v & 0xffffffffULL));
+    write_u32_le(p + 4, (uint32_t)(v >> 32));
+}
+
+UnWaitState* un_wait_new(void) {
+    UnWaitState* st = calloc(1, sizeof *st);
+    if (st == NULL) return NULL;
+    if (pthread_mutex_init(&st->mu, NULL) != 0) {
+        free(st);
+        return NULL;
+    }
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) != 0) {
+        pthread_mutex_destroy(&st->mu);
+        free(st);
+        return NULL;
+    }
+#if !defined(__APPLE__)
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
+    int rc = pthread_cond_init(&st->cv, &attr);
+    pthread_condattr_destroy(&attr);
+    if (rc != 0) {
+        pthread_mutex_destroy(&st->mu);
+        free(st);
+        return NULL;
+    }
+    return st;
+}
+
+void un_wait_free(UnWaitState* st) {
+    if (st == NULL) return;
+    pthread_cond_destroy(&st->cv);
+    pthread_mutex_destroy(&st->mu);
+    free(st);
+}
+
+void un_wait_set_drain_cb(UnWaitState* st, un_drain_fn cb, void* ctx) {
+    pthread_mutex_lock(&st->mu);
+    st->drain_cb = cb;
+    st->drain_ctx = ctx;
+    pthread_mutex_unlock(&st->mu);
+}
+
+void un_wait_post_io(UnWaitState* st) {
+    pthread_mutex_lock(&st->mu);
+    st->pending_io++;
+    pthread_cond_signal(&st->cv);
+    pthread_mutex_unlock(&st->mu);
+}
+
+void un_wait_post_wakeup(UnWaitState* st) {
+    pthread_mutex_lock(&st->mu);
+    st->pending_wakeup++;
+    pthread_cond_signal(&st->cv);
+    pthread_mutex_unlock(&st->mu);
+}
+
+void un_wait_set_stdin_queued(UnWaitState* st, size_t bytes) {
+    pthread_mutex_lock(&st->mu);
+    st->stdin_queued = bytes;
+    if (bytes > 0) {
+        pthread_cond_signal(&st->cv);
+    }
+    pthread_mutex_unlock(&st->mu);
+}
+
+UnWaitStats un_wait_stats(UnWaitState* st) {
+    pthread_mutex_lock(&st->mu);
+    UnWaitStats s = st->stats;
+    pthread_mutex_unlock(&st->mu);
+    return s;
+}
+
+int un_wait_has_exited(UnWaitState* st) {
+    pthread_mutex_lock(&st->mu);
+    int e = st->exited;
+    pthread_mutex_unlock(&st->mu);
+    return e;
+}
+
+uint32_t un_wait_exit_code(UnWaitState* st) {
+    pthread_mutex_lock(&st->mu);
+    uint32_t c = st->exit_code;
+    pthread_mutex_unlock(&st->mu);
+    return c;
+}
+
+static size_t eval_ready(
+    const ParsedSub* subs,
+    size_t nsubs,
+    size_t stdin_queued,
+    ReadyEvent* out
+) {
+    size_t count = 0;
+    for (size_t i = 0; i < nsubs; i++) {
+        const ParsedSub* s = &subs[i];
+        ReadyEvent ev = {s->userdata, UN_WASI_ESUCCESS, s->tag, 0};
+        if (s->tag == UN_WASI_EVENTTYPE_CLOCK) {
+            if (clock_now_ns(s->clock_id) >= s->deadline_ns) {
+                out[count++] = ev;
+            }
+            continue;
+        }
+        if (s->tag == UN_WASI_EVENTTYPE_FD_READ) {
+            if (s->fd == 0) {
+                if (stdin_queued == 0) continue;
+                ev.nbytes = (uint64_t)stdin_queued;
+            } else {
+                /* Only stdin (fd 0) is readable in the unkernel WASI host. */
+                ev.error = UN_WASI_EBADF;
+            }
+            out[count++] = ev;
+            continue;
+        }
+        if (s->tag == UN_WASI_EVENTTYPE_FD_WRITE) {
+            if (s->fd == 1 || s->fd == 2) {
+                ev.error = UN_WASI_ESUCCESS;
+            } else {
+                ev.error = UN_WASI_EBADF;
+            }
+            out[count++] = ev;
+            continue;
+        }
+        ev.error = UN_WASI_EBADF;
+        out[count++] = ev;
+    }
+    return count;
+}
+
+static void write_events(
+    uint8_t* mem,
+    uint32_t out_off,
+    uint32_t nevents_off,
+    const ReadyEvent* events,
+    size_t count
+) {
+    for (size_t i = 0; i < count; i++) {
+        uint8_t* dst = mem + out_off + EV_SIZE * i;
+        memset(dst, 0, EV_SIZE);
+        write_u64_le(dst, events[i].userdata);
+        write_u16_le(dst + 8, events[i].error);
+        dst[10] = events[i].type;
+        write_u64_le(dst + 16, events[i].nbytes);
+    }
+    write_u32_le(mem + nevents_off, (uint32_t)count);
+}
+
+static int range_ok(size_t mem_size, uint32_t off, size_t len) {
+    return (size_t)off <= mem_size && len <= mem_size - (size_t)off;
+}
+
+uint32_t un_poll_oneoff(
+    UnWaitState* st,
+    uint8_t* mem,
+    size_t mem_size,
+    uint32_t inp,
+    uint32_t out,
+    uint32_t nsubs,
+    uint32_t nevents
+) {
+    if (st == NULL) return UN_WASI_EINVAL;
+
+    pthread_mutex_lock(&st->mu);
+    if (st->exited) {
+        uint32_t code = st->exit_code;
+        pthread_mutex_unlock(&st->mu);
+        un_proc_exit_transfer(code);
+    }
+    size_t stdin_q = st->stdin_queued;
+    pthread_mutex_unlock(&st->mu);
+
+    if (nsubs == 0) return UN_WASI_EINVAL;
+    if (mem == NULL) return UN_WASI_EFAULT;
+    if (nsubs > mem_size / SUB_SIZE || nsubs > mem_size / EV_SIZE) return UN_WASI_EFAULT;
+    if (!range_ok(mem_size, inp, (size_t)nsubs * SUB_SIZE)
+        || !range_ok(mem_size, out, (size_t)nsubs * EV_SIZE)
+        || !range_ok(mem_size, nevents, 4)) {
+        return UN_WASI_EFAULT;
+    }
+
+    ParsedSub stack_subs[STACK_SUBS_CAP];
+    ReadyEvent stack_evs[STACK_SUBS_CAP];
+    ParsedSub* subs = stack_subs;
+    ReadyEvent* evs = stack_evs;
+    if (nsubs > STACK_SUBS_CAP) {
+        subs = malloc((size_t)nsubs * sizeof *subs);
+        evs = malloc((size_t)nsubs * sizeof *evs);
+        if (subs == NULL || evs == NULL) {
+            free(subs == stack_subs ? NULL : subs);
+            free(evs == stack_evs ? NULL : evs);
+            return UN_WASI_EINVAL;
+        }
+    }
+
+    for (uint32_t i = 0; i < nsubs; i++) {
+        const uint8_t* p = mem + inp + (size_t)i * SUB_SIZE;
+        ParsedSub* s = &subs[i];
+        memset(s, 0, sizeof *s);
+        s->userdata = read_u64_le(p);
+        s->tag = p[8];
+        if (s->tag == UN_WASI_EVENTTYPE_CLOCK) {
+            s->clock_id = read_u32_le(p + 16);
+            uint64_t timeout = read_u64_le(p + 24);
+            uint16_t flags = read_u16_le(p + 40);
+            if (flags & UN_WASI_SUBCLOCK_ABSTIME) {
+                s->deadline_ns = timeout;
+            } else {
+                uint64_t now = clock_now_ns(s->clock_id);
+                s->deadline_ns = (UINT64_MAX - now < timeout) ? UINT64_MAX : now + timeout;
+            }
+        } else {
+            s->fd = read_u32_le(p + 16);
+        }
+    }
+
+    /* Fast path: if any subscription is already ready, return at once. */
+    size_t ready_n = eval_ready(subs, nsubs, stdin_q, evs);
+    if (ready_n > 0) {
+        write_events(mem, out, nevents, evs, ready_n);
+        if (subs != stack_subs) free(subs);
+        if (evs != stack_evs) free(evs);
+        return UN_WASI_ESUCCESS;
+    }
+
+    /* Block on the condition variable until the earliest clock deadline,
+     * an I/O completion, a host wakeup, stdin arrival, or guest exit. */
+    pthread_mutex_lock(&st->mu);
+    st->stats.idles++;
+    for (;;) {
+        if (st->exited) {
+            uint32_t code = st->exit_code;
+            pthread_mutex_unlock(&st->mu);
+            if (subs != stack_subs) free(subs);
+            if (evs != stack_evs) free(evs);
+            un_proc_exit_transfer(code);
+        }
+        if (st->pending_io > 0 || st->pending_wakeup > 0) {
+            st->stats.io_drained += st->pending_io;
+            st->stats.wakeups_drained += st->pending_wakeup;
+            st->pending_io = 0;
+            st->pending_wakeup = 0;
+            stdin_q = st->stdin_queued;
+            break;
+        }
+        stdin_q = st->stdin_queued;
+        if (eval_ready(subs, nsubs, stdin_q, evs) > 0) {
+            break;
+        }
+
+        int has_clock = 0;
+        uint64_t min_wait_ns = UINT64_MAX;
+        for (uint32_t i = 0; i < nsubs; i++) {
+            if (subs[i].tag == UN_WASI_EVENTTYPE_CLOCK) {
+                has_clock = 1;
+                uint64_t now = clock_now_ns(subs[i].clock_id);
+                uint64_t rem = subs[i].deadline_ns > now ? subs[i].deadline_ns - now : 0;
+                if (rem < min_wait_ns) min_wait_ns = rem;
+            }
+        }
+
+        if (has_clock) {
+            if (min_wait_ns == 0) break;
+            /* Cap each wait slice to 1 hour so huge WASI timeouts (e.g.
+             * UINT64_MAX) never overflow timespec.tv_sec. */
+            const uint64_t MAX_SLICE_NS = 3600ULL * NS_PER_SEC;
+            uint64_t slice_ns = min_wait_ns > MAX_SLICE_NS ? MAX_SLICE_NS : min_wait_ns;
+#if defined(__APPLE__)
+            struct timespec rel;
+            rel.tv_sec = (time_t)(slice_ns / NS_PER_SEC);
+            rel.tv_nsec = (long)(slice_ns % NS_PER_SEC);
+            int rc = pthread_cond_timedwait_relative_np(&st->cv, &st->mu, &rel);
+#else
+            uint64_t mono_now = un_monotonic_ns();
+            uint64_t target = (UINT64_MAX - mono_now < slice_ns) ? UINT64_MAX : mono_now + slice_ns;
+            struct timespec abs_ts;
+            abs_ts.tv_sec = (time_t)(target / NS_PER_SEC);
+            abs_ts.tv_nsec = (long)(target % NS_PER_SEC);
+            int rc = pthread_cond_timedwait(&st->cv, &st->mu, &abs_ts);
+#endif
+            if (rc == ETIMEDOUT) {
+                stdin_q = st->stdin_queued;
+                /* Re-check in case of coarse timer rounding or capped slice. */
+                if (eval_ready(subs, nsubs, stdin_q, evs) > 0) break;
+            }
+        } else {
+            pthread_cond_wait(&st->cv, &st->mu);
+        }
+    }
+    un_drain_fn cb = st->drain_cb;
+    void* cb_ctx = st->drain_ctx;
+    pthread_mutex_unlock(&st->mu);
+
+    if (cb != NULL) {
+        cb(cb_ctx);
+        pthread_mutex_lock(&st->mu);
+        stdin_q = st->stdin_queued;
+        pthread_mutex_unlock(&st->mu);
+    }
+
+    ready_n = eval_ready(subs, nsubs, stdin_q, evs);
+    write_events(mem, out, nevents, evs, ready_n);
+    if (subs != stack_subs) free(subs);
+    if (evs != stack_evs) free(evs);
+    return UN_WASI_ESUCCESS;
+}
+
+uint32_t un_sched_yield(UnWaitState* st) {
+    if (st == NULL) return UN_WASI_EINVAL;
+    pthread_mutex_lock(&st->mu);
+    if (st->exited) {
+        uint32_t code = st->exit_code;
+        pthread_mutex_unlock(&st->mu);
+        un_proc_exit_transfer(code);
+    }
+    st->stats.yields++;
+    st->stats.io_drained += st->pending_io;
+    st->stats.wakeups_drained += st->pending_wakeup;
+    st->pending_io = 0;
+    st->pending_wakeup = 0;
+    un_drain_fn cb = st->drain_cb;
+    void* cb_ctx = st->drain_ctx;
+    pthread_mutex_unlock(&st->mu);
+
+    if (cb != NULL) {
+        cb(cb_ctx);
+    }
+    return UN_WASI_ESUCCESS;
+}
+
+void un_proc_exit(UnWaitState* st, uint32_t code) {
+    if (st != NULL) {
+        pthread_mutex_lock(&st->mu);
+        st->exited = 1;
+        st->exit_code = code;
+        pthread_cond_broadcast(&st->cv);
+        pthread_mutex_unlock(&st->mu);
+    }
+    un_proc_exit_transfer(code);
+}
+
+typedef struct {
+    UnWaitState* st;
+    uint32_t code;
+    int* after_reached;
+} GuardedExitArg;
+
+static int guarded_exit_entry(void* arg) {
+    GuardedExitArg* a = arg;
+    un_proc_exit(a->st, a->code);
+    /* Unreachable: un_proc_exit transfers to root and never returns. */
+    if (a->after_reached != NULL) *a->after_reached = 1;
+    return UN_OK;
+}
+
+int un_test_guarded_proc_exit(UnWaitState* st, uint32_t code, int* after_reached) {
+    if (after_reached != NULL) *after_reached = 0;
+    GuardedExitArg a = {st, code, after_reached};
+    return un_call_guarded(guarded_exit_entry, &a);
+}

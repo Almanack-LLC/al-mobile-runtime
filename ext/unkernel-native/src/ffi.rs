@@ -1,6 +1,6 @@
 //! Raw bindings to the C layer (c/un_host.h, c/un_smoke.c).
 
-use std::ffi::{c_char, c_int};
+use std::ffi::{c_char, c_int, c_void};
 
 #[repr(C)]
 pub struct UnSmoke {
@@ -12,6 +12,20 @@ pub struct UnKernel {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+pub struct UnWaitState {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnWaitStats {
+    pub idles: u64,
+    pub yields: u64,
+    pub io_drained: u64,
+    pub wakeups_drained: u64,
+}
+
 pub const OP_CALL: c_int = 0;
 pub const OP_LOAD: c_int = 1;
 pub const OP_STORE: c_int = 2;
@@ -21,6 +35,7 @@ pub const OP_RECURSE: c_int = 5;
 
 unsafe extern "C" {
     pub fn un_last_unexpected_import() -> *const c_char;
+    pub fn un_last_exit_code() -> u32;
 
     pub fn un_smoke_new(out: *mut *mut UnSmoke) -> c_int;
     pub fn un_smoke_free(s: *mut UnSmoke);
@@ -36,4 +51,28 @@ unsafe extern "C" {
     pub fn un_kernel_banner(k: *mut UnKernel, buf: *mut c_char, n: usize) -> usize;
     pub fn un_kernel_memory(k: *mut UnKernel, size: *mut u64) -> *mut u8;
     pub fn un_kernel_run_start(k: *mut UnKernel) -> c_int;
+
+    pub fn un_wait_new() -> *mut UnWaitState;
+    pub fn un_wait_free(st: *mut UnWaitState);
+    pub fn un_wait_set_drain_cb(st: *mut UnWaitState, cb: Option<unsafe extern "C" fn(*mut c_void)>, ctx: *mut c_void);
+    pub fn un_wait_post_io(st: *mut UnWaitState);
+    pub fn un_wait_post_wakeup(st: *mut UnWaitState);
+    pub fn un_wait_set_stdin_queued(st: *mut UnWaitState, bytes: usize);
+    pub fn un_wait_stats(st: *mut UnWaitState) -> UnWaitStats;
+    pub fn un_wait_has_exited(st: *mut UnWaitState) -> c_int;
+    pub fn un_wait_exit_code(st: *mut UnWaitState) -> u32;
+    pub fn un_poll_oneoff(
+        st: *mut UnWaitState,
+        mem: *mut u8,
+        mem_size: usize,
+        inp: u32,
+        out: u32,
+        nsubs: u32,
+        nevents: u32,
+    ) -> u32;
+    pub fn un_sched_yield(st: *mut UnWaitState) -> u32;
+    pub fn un_test_guarded_proc_exit(st: *mut UnWaitState, code: u32, after_reached: *mut c_int) -> c_int;
+    pub fn un_monotonic_ns() -> u64;
+    pub fn un_realtime_ns() -> u64;
+    pub fn un_thread_cpu_ns() -> u64;
 }

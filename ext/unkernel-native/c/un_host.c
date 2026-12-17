@@ -10,6 +10,7 @@
 /* One guest run at a time per kernel thread. */
 static _Thread_local jmp_buf* un_root;
 static _Thread_local const char* un_import_name;
+static _Thread_local uint32_t un_exit_code;
 
 int un_call_guarded(un_guarded_fn fn, void* arg) {
     jmp_buf here;
@@ -49,4 +50,13 @@ void un_unexpected_import(wasmModuleInstance* instance, const char* name) {
 
 const char* un_last_unexpected_import(void) {
     return un_import_name;
+}
+
+void un_proc_exit_transfer(uint32_t code) {
+    un_exit_code = code;
+    un_end(UN_PROC_EXIT);
+}
+
+uint32_t un_last_exit_code(void) {
+    return un_exit_code;
 }
