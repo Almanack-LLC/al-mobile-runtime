@@ -16,12 +16,21 @@ enum {
     UN_TRAP_BASE = 1,                    /* + w2c2 Trap value */
     UN_STACK_EXHAUSTED = 100,
     UN_UNEXPECTED_IMPORT = 101,
+    UN_GUEST_FATAL = 102,               /* host-detected guest failure; see un_guest_message */
 };
 
 /* The root context of the current guest run: a guarded call returns here
  * on a trap. G1 uses one stack; group 3 makes this the root fiber. */
 typedef int (*un_guarded_fn)(void* arg);
 int un_call_guarded(un_guarded_fn fn, void* arg);
+
+/* Guests on fibers (un_guest.c). un_host_enter_fibers clears the guarded
+ * root for the guest's duration and returns the saved one; a trap with no
+ * guarded call on the running stack then calls `hook`, which must not
+ * return. un_host_leave_fibers restores the saved root. */
+typedef void (*un_end_hook_fn)(void* ctx, int reason) __attribute__((noreturn));
+void* un_host_enter_fibers(un_end_hook_fn hook, void* ctx);
+void un_host_leave_fibers(void* saved_root);
 
 /* The name of the import that ended the last run with
  * UN_UNEXPECTED_IMPORT, or NULL. */

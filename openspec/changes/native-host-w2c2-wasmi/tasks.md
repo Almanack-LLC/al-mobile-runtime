@@ -41,7 +41,7 @@ A failed gate stops the change. Record what failed in
 ## 3. Fibers, idle wait and traps
 
 - [x] 3.1 Implement the fiber layer (design D3): guard-paged stacks and an aarch64 switch, or `corosensei` if it builds for `aarch64-apple-ios` and `aarch64-linux-android`. Record the choice and why. Verify: unit tests on macOS arm64 for create, switch, 10,000 switches with stable RSS, and freeing a dead stack from another stack.
-- [ ] 3.2 Implement `wasm_switch_to` as in the pinned JS host. Verify: with a fake kernel module, tests show that
+- [x] 3.2 Implement `wasm_switch_to` as in the pinned JS host. Verify: with a fake kernel module, tests show that
   - a new task starts in `ret_from_fork(prev, next)`;
   - a resumed task's switch returns `prev`;
   - a dead task is never resumed and its stack is freed before further guest work;
