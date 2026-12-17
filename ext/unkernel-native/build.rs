@@ -51,15 +51,34 @@ fn main() {
         .unwrap_or_else(|| root.join("vendor/w2c2"));
     let stamp = w2c2_dir.join(".al-patched");
     println!("cargo:rerun-if-changed={}", stamp.display());
+    // The stamp is "<commit> <SHA-256 of the patches concatenated in name
+    // order>", written by scripts/fetch-w2c2.sh; both fields must match.
+    let mut patch_files: Vec<PathBuf> = fs::read_dir(manifest.join("patches"))
+        .expect("patches/")
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let name = p.file_name().unwrap().to_string_lossy();
+            name.starts_with("w2c2-") && name.ends_with(".patch")
+        })
+        .collect();
+    patch_files.sort();
+    let mut patch_hash = Sha256::new();
+    for p in &patch_files {
+        patch_hash.update(fs::read(p).unwrap());
+    }
+    let want = format!("{} {}", pins.w2c2_commit, hex(&patch_hash.finalize()));
     let stamp_text = fs::read_to_string(&stamp).unwrap_or_default();
-    if stamp_text.split_whitespace().next() != Some(pins.w2c2_commit.as_str()) {
+    if stamp_text.trim() != want {
         panic!(
-            "{} is not w2c2 {} with this repo's patches; run scripts/fetch-w2c2.sh",
+            "{} is not w2c2 {} with the current patches (stamp {:?}, want {:?}); run scripts/fetch-w2c2.sh",
             w2c2_dir.display(),
-            pins.w2c2_commit
+            pins.w2c2_commit,
+            stamp_text.trim(),
+            want
         );
     }
     let w2c2 = w2c2_dir.join("w2c2/w2c2");
+    println!("cargo:rerun-if-changed={}", w2c2.display());
     let w2c2_include = w2c2_dir.join("w2c2");
 
     // Translate.

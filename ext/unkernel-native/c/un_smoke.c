@@ -45,18 +45,15 @@ static void* un_resolve(WasmName module, WasmName name) {
 
 /* ---- smoke module ---------------------------------------------------- */
 
-typedef UN_BOX(m5_smokeInstance) UnSmokeBox;
-_Static_assert(offsetof(UnSmokeBox, instance) == sizeof(uintptr_t), "stack-limit word precedes the instance");
-
 typedef struct UnSmoke {
-    UnSmokeBox box;
+    m5_smokeInstance instance;
     wasmMemory* memory;
 } UnSmoke;
 
 static int smoke_instantiate(void* arg) {
     UnSmoke* s = arg;
     un_resolving_memory = s->memory;
-    m5_smokeInstantiate(&s->box.instance, un_resolve);
+    m5_smokeInstantiate(&s->instance, un_resolve);
     un_resolving_memory = NULL;
     return UN_OK;
 }
@@ -74,7 +71,7 @@ int un_smoke_new(UnSmoke** out) {
 }
 
 void un_smoke_free(UnSmoke* s) {
-    m5_smokeFreeInstance(&s->box.instance);
+    m5_smokeFreeInstance(&s->instance);
     un_memory_free(s->memory);
     free(s);
 }
@@ -100,7 +97,7 @@ enum { OP_CALL, OP_LOAD, OP_STORE, OP_PAIRSUM, OP_BOOM, OP_RECURSE };
 
 static int smoke_dispatch(void* arg) {
     SmokeCall* c = arg;
-    m5_smokeInstance* i = &c->s->box.instance;
+    m5_smokeInstance* i = &c->s->instance;
     switch (c->op) {
     case OP_CALL: c->result = m5_smokeExport4_call(i, c->a, c->b); break;
     case OP_LOAD: c->result = m5_smokeExport4_load(i, c->a); break;
@@ -146,12 +143,12 @@ int un_smoke_recurse_bounded(UnSmoke* s, size_t stack_size, size_t headroom, uin
     pthread_attr_init(&attr);
     pthread_attr_setstack(&attr, lo, stack_size);
     RecurseRun run = {s, -1};
-    s->box.stack_limit = (uintptr_t)(lo + headroom);
+    s->instance.common.stackLimit = (uintptr_t)(lo + headroom);
     pthread_t t;
     int rc = pthread_create(&t, &attr, recurse_thread, &run);
     if (rc == 0) pthread_join(t, NULL);
     pthread_attr_destroy(&attr);
-    s->box.stack_limit = 0;
+    s->instance.common.stackLimit = 0;
     un_platform_unmap(region, total);
     *depth = un_smoke_peek32(s, 0);
     return rc == 0 ? run.reason : -1;
@@ -159,18 +156,15 @@ int un_smoke_recurse_bounded(UnSmoke* s, size_t stack_size, size_t headroom, uin
 
 /* ---- the kernel ------------------------------------------------------ */
 
-typedef UN_BOX(m8_unkernelInstance) UnKernelBox;
-_Static_assert(offsetof(UnKernelBox, instance) == sizeof(uintptr_t), "stack-limit word precedes the instance");
-
 typedef struct UnKernel {
-    UnKernelBox box;
+    m8_unkernelInstance instance;
     wasmMemory* memory;
 } UnKernel;
 
 static int kernel_instantiate(void* arg) {
     UnKernel* k = arg;
     un_resolving_memory = k->memory;
-    m8_unkernelInstantiate(&k->box.instance, un_resolve);
+    m8_unkernelInstantiate(&k->instance, un_resolve);
     un_resolving_memory = NULL;
     return UN_OK;
 }
@@ -188,22 +182,22 @@ int un_kernel_new(uint32_t pages, UnKernel** out) {
 }
 
 void un_kernel_free(UnKernel* k) {
-    m8_unkernelFreeInstance(&k->box.instance);
+    m8_unkernelFreeInstance(&k->instance);
     un_memory_free(k->memory);
     free(k);
 }
 
 uint32_t un_kernel_abi_version(UnKernel* k) {
-    return m8_unkernelExport14_kwX5FabiX5Fversion(&k->box.instance);
+    return m8_unkernelExport14_kwX5FabiX5Fversion(&k->instance);
 }
 
 uint32_t un_kernel_table_size(UnKernel* k) {
-    return m8_unkernelExport25_X5FX5FindirectX5FfunctionX5Ftable(&k->box.instance)->size;
+    return m8_unkernelExport25_X5FX5FindirectX5FfunctionX5Ftable(&k->instance)->size;
 }
 
 /* Copies the NUL-terminated string at the kernel's linux_banner symbol. */
 size_t un_kernel_banner(UnKernel* k, char* buf, size_t n) {
-    uint64_t addr = *m8_unkernelExport12_linuxX5Fbanner(&k->box.instance);
+    uint64_t addr = *m8_unkernelExport12_linuxX5Fbanner(&k->instance);
     if (n == 0 || addr >= k->memory->size) return 0;
     size_t i = 0;
     while (i + 1 < n && addr + i < k->memory->size && k->memory->data[addr + i] != 0) {
@@ -221,7 +215,7 @@ uint8_t* un_kernel_memory(UnKernel* k, uint64_t* size) {
 
 static int kernel_start(void* arg) {
     UnKernel* k = arg;
-    m8_unkernelExport6_X5Fstart(&k->box.instance);
+    m8_unkernelExport6_X5Fstart(&k->instance);
     return UN_OK;
 }
 

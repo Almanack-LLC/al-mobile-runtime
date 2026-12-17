@@ -18,15 +18,6 @@ enum {
     UN_UNEXPECTED_IMPORT = 101,
 };
 
-/* A module instance with the stack-limit word in front of it (un_hooks.h).
- * `instance` must be the first member of the generated instance struct,
- * which w2c2 guarantees (`wasmModuleInstance common`). */
-#define UN_BOX(T)                                                            \
-    struct {                                                                 \
-        uintptr_t stack_limit;                                               \
-        T instance;                                                          \
-    }
-
 /* The root context of the current guest run: a guarded call returns here
  * on a trap. G1 uses one stack; group 3 makes this the root fiber. */
 typedef int (*un_guarded_fn)(void* arg);

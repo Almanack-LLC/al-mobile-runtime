@@ -1,0 +1,17 @@
+diff --git a/w2c2/w2c2_base.h b/w2c2/w2c2_base.h
+index 75800ed..052c865 100644
+--- a/w2c2/w2c2_base.h
++++ b/w2c2/w2c2_base.h
+@@ -2045,6 +2045,12 @@ struct wasmModuleInstance {
+     wasmImportResolver resolveImports;
+     struct wasmModuleInstance* (*newChild)(struct wasmModuleInstance* self);
+     void (*freeChild)(struct wasmModuleInstance* child);
++    /*
++     * Lowest stack address the code running on this instance may use, or 0
++     * for no check. Read by the host's W2C2_FUNCTION_ENTRY hook; the host
++     * rewrites it when it switches stacks.
++     */
++    uintptr_t stackLimit;
+ };
+ 
+ 

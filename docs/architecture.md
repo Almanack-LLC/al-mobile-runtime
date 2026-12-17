@@ -443,8 +443,8 @@ per-app memory cgroup limit applies is [unverified].
 | unkernel | npm `unkernel@0.3.0-261208-e33fa0c` (`dist/unkernel.wasm`, 13,323,399 bytes, SHA-256 `d22b3b9da315ac1ac3f4553eb3df3b9f3387d5ca4d62182189722f44e3f1085e`; zero runtime dependencies), locked in `node-project/package-lock.json` | npm; file hash [verified: locked package, 2026-12-17]. N1 extracts it with `scripts/fetch-unkernel.sh` (npm integrity of the tarball, then the file hash) |
 | Alpine image | `https://github.com/pithings/unkernel/releases/download/v0.3.0-261208-e33fa0c/alpine.erofs`, 4,046,848 bytes, SHA-256 `dc82c43f120ba8e0ff9444dc80da489519c8e97fcd9c979b99630e12f297046a`, image `alpine-3.24.4-aec4c39d8fbadfdc`. Bundled in the APK, never downloaded at run time | the release's `distros.json` [verified] |
 | `ws` | 8.23.2, locked in `package-lock.json` | npm |
-| w2c2 (N1) | commit `b0df88f5f877aed16eae32b1699c55cd0b4d2027` (2026-12-09), MIT, with this repo's patches `ext/unkernel-native/patches/w2c2-*.patch` (a function-entry hook for the stack check; `const` function-export tables). Built by `scripts/fetch-w2c2.sh` into `vendor/w2c2` | https://github.com/turbolent/w2c2 |
-| wasmi (N1) | 2.0.6, MIT/Apache-2.0. Pinned ahead of use (tasks 9.x); `scripts/check-env.sh` checks `ext/unkernel-native/Cargo.lock` once it is a dependency | crates.io |
+| w2c2 (N1) | commit `b0df88f5f877aed16eae32b1699c55cd0b4d2027` (2026-12-09), MIT, with this repo's patches `ext/unkernel-native/patches/w2c2-*.patch` (0001 a function-entry hook for the stack check; 0002 `const` function-export tables; 0003 a `stackLimit` field in `wasmModuleInstance`). Built by `scripts/fetch-w2c2.sh` into `vendor/w2c2` | https://github.com/turbolent/w2c2 |
+| wasmi (N1) | 2.0.6, MIT/Apache-2.0. Pinned ahead of use (tasks 9.x); `scripts/check-env.sh --n1` checks `ext/unkernel-native/Cargo.lock` once it is a dependency | crates.io |
 | NSH CLI | **0.9.0** (tag `v0.9.0`, commit `24aaed6cad66d4456cbaae5145694dd9c1aafae0`), installed with `curl -fsSL https://nsh.dev/install.sh \| NSH_VERSION=v0.9.0 sh` (the script checks the archive's SHA-256). Not Homebrew and not `nsh update`, which follow the latest release. The running CLI selects the native runtime, so the CLI version is the pin | nsh.dev `docs/installation` [verified] |
 | Rust | 1.99.1 (`rust-toolchain.toml`), targets `armv7-linux-androideabi` (PoC, `armeabi-v7a`) and `aarch64-linux-android` (later, `arm64-v8a`) | rustup |
 | JDK | 17 | |
@@ -597,7 +597,7 @@ can be revisited if nodejs-mobile, NSH or unkernel change.
 | R14 | Does w2c2 translate the pinned kernel into C that compiles, links and runs with runtime checks on? (N1, `openspec/changes/native-host-w2c2-wasmi`) | **verified on macOS arm64** (Apple M4 VM, macOS 27.2.1, 2026-12-17): the kernel instantiates, its start function runs, `linux_banner` reads "Linux version 7.3.8+", and `_start` runs until its first host import (`docs/milestones/n1.md`) | G1 |
 | R15 | Fiber task switching (`wasm_switch_to`) and stack exhaustion in the native host | partly verified: a per-function stack check traps before the guard page on macOS arm64 (G1); fiber switching unverified | G2 |
 | R16 | Android performance of the w2c2 kernel and wasmi without V8's JIT | unverified | G4 |
-| R17 | wasmi's shared-memory API (one `GuestMemory` owner) and bounded reclamation of downloaded modules | unverified | G5 |
+| R17 | wasmi's shared-memory API (one `GuestMemory` owner, design D5) and bounded reclamation of the engine generations that hold kwemu-generated modules sharing guest memory (design D6, task 9.4) | unverified | G5 |
 
 ### 13.2 Owner items
 
