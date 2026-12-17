@@ -81,6 +81,12 @@ once; the module's memory MAY be reclaimed later. [unverified]
 - **WHEN** slot S receives module A, then module B, then is freed
 - **THEN** S holds the entry it had before A
 
+#### Scenario: Failed compile at an eviction boundary
+
+- **GIVEN** slot S holds module A and the generation budget is used up
+- **WHEN** a compile into S fails validation
+- **THEN** compile returns -1 and S holds its original stub, not A and not a partial module
+
 #### Scenario: WARM fails
 
 - **WHEN** a module traps during its WARM call
@@ -145,6 +151,11 @@ call depth, fuel and wall-clock time SHALL be limited by host settings.
 
 - **WHEN** a module with no imports runs past its wall-clock deadline while total fuel remains
 - **THEN** it is stopped within one fuel slice of the deadline
+
+#### Scenario: Start section
+
+- **WHEN** a downloaded module has a wasm start section
+- **THEN** loading fails with an error naming the start section, before instantiation
 
 #### Scenario: Oversized input
 

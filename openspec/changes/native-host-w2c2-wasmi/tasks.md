@@ -36,7 +36,7 @@ A failed gate stops the change. Record what failed in
   Verify: the test passes on macOS. If w2c2 fails, record why, build the wasm2c runtime adapter (memory, table entries, traps), and repeat 2.1–2.2.
 - [ ] 2.3 Confirm or add a per-fiber stack-pointer (or saved/restored depth) check at function entry in the generated code, with headroom for imports, wasmi and trap reporting (design D4). Verify: a module that recurses without limit traps through the normal path, not at the guard page; with one fiber parked deep and another exhausting its stack, only the running fiber traps and a reboot works.
 - [ ] 2.4 Write the C import layer and the Rust boundary (design D2): every import is C; Rust runs under `catch_unwind` and returns a status; only C performs a trap or an exit. Verify: a test whose Rust import panics ends with a reported trap, and a test that inspects parked fibers finds no Rust frame on them.
-- [ ] 2.5 Add the executable-memory build check (design D10): the single platform mapping function, and the link-map audit of the final binaries with the audited list. Verify: a deliberate `mprotect(PROT_EXEC)` in a test object fails the check.
+- [ ] 2.5 Add the executable-memory build check (design D10): the single platform mapping function, and the object-reference audit (link map for what shipped; undefined symbols and relocations per input object) with the audited list. Verify: a deliberate `mprotect(PROT_EXEC)` in a test object fails the check.
 
 ## 3. Fibers, idle wait and traps
 
@@ -83,13 +83,13 @@ A failed gate stops the change. Record what failed in
 
 - [ ] 6.1 Implement virtio-net with `smoltcp` at the JS host's addresses, and forward TCP streams and DNS through Wisp v1 with the M3 credential (design D8). Add no direct-socket backend. Verify against the M3 Wisp test server:
   - with no proxy, `wget -T 5` fails and the host opens no socket;
-  - with a valid credential, `wget` against an allowed hostname succeeds, the test server receives the original hostname, and the host makes no DNS lookup of it;
+  - with a valid credential, the guest's DNS query gets a synthetic address from the host, `wget` against an allowed hostname succeeds, the Wisp CONNECT carries the original hostname, and the host makes no DNS lookup of it;
   - with a wrong credential, it fails, the rejection is reported, and only the rejected handshake is seen.
 
 ## 7. G3: iPhone
 
 - [ ] 7.1 Build an XCFramework and a minimal SwiftUI test app (one console view). Install it on an iPhone with a development signature, and run it without a debugger attached. Verify: the M1 checks pass, and the record names the iPhone model, iOS version, commit SHA and app build.
-- [ ] 7.2 Repeat with a release signature (ad hoc or TestFlight). Run the D10 checks: `codesign -d --entitlements` shows no JIT or dynamic-codesigning entitlement; the interpose's positive control is logged and rejected; no other executable request is logged during boot. Verify: all three results are recorded.
+- [ ] 7.2 Repeat with a release signature (ad hoc or TestFlight). Run the D10 checks: `codesign -d --entitlements` shows no JIT or dynamic-codesigning entitlement; the positive control of the interposer (built into the signed test executable or a signed embedded framework) is logged and rejected; no other executable request is logged during boot. Verify: all three results are recorded.
 - [ ] 7.3 On the iPhone, run the 5.3 measurements, the 200-process scenario, `sleep 2`, deep recursion, and panic-and-reboot. Record the RSS peak and any jetsam event. Verify: recorded in `docs/milestones/n1.md`.
 
 ## 8. G4: Android arm64
@@ -113,18 +113,18 @@ A failed gate stops the change. Record what failed in
   - replace then free, which restores the original entry and returns A's trampoline to the pool (repeated replacement of one slot does not exhaust the pool);
   - pool exhaustion;
   - a trap during a later dispatch, which ends the guest.
-- [ ] 9.4 Implement reclamation by eviction and engine generation, with a budget that counts every allocating attempt (design D6). Verify with a test that forces several evictions, then a failed rebuild, then repeated failed installs:
-  - the buffer is the same one throughout;
+- [ ] 9.4 Implement reclamation by eviction and engine generation, with a budget that counts every allocating attempt (design D6). Verify:
+  - with the backend enabled, repeated allocating failed installs use up the budget and trigger an eviction;
+  - a failed compile into a slot holding a module keeps the module without eviction, and leaves the stub at an eviction boundary;
   - evicted slots hold their original entries, and a later `free` of one is ignored;
-  - guest results match a run without eviction;
-  - memory stays under one bound fixed before the test;
-  - after the failed rebuild, compile refuses with -1.
+  - after several evictions, a failed generation creation latches refusal (-1);
+  - throughout, the buffer is the same one, guest results match a run without eviction, and memory stays under one bound fixed before the test.
 - [ ] 9.5 Implement downloaded modules (design D7). Verify with tests for:
   - an ungranted import, whose error names it;
   - input above the size limit;
   - an infinite loop stopped by fuel;
   - a module with no imports stopped by the deadline while total fuel remains;
-  - a start function held to the same limits;
+  - a module with a wasm start section rejected at load, distinct from a module whose exported function has no imports;
   - a memory limit, with multi-memory disabled;
   - a granted host function that stays within its documented bound;
   - modules running on the worker thread, never on the kernel thread.

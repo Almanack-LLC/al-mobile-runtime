@@ -302,13 +302,21 @@ free of a slot evicted by a rebuild (below) is ignored silently.
 - **Budget.** Each generation has a budget: a count of modules and a total
   of input bytes. Every compile attempt that allocates in the engine
   counts, including attempts that fail after translation or instantiation.
-- **Eviction.** When the budget is used up, the next compile call:
-  1. restores every installed slot to its saved original entry, which is
+- **Eviction is a separate step, before the compile transaction.** When
+  the budget is used up, the next compile call first evicts:
+  1. it restores every installed slot to its saved original entry, which is
      kwemu's stub;
-  2. releases all trampolines;
-  3. drops the old generation entirely, including its memory binding.
+  2. it releases all trampolines;
+  3. it drops the old generation entirely, including its memory binding;
+  4. it creates a new generation.
 
-  It then creates a new generation for this compile. No module is
+  Only then does the compile transaction (steps 1–8 above) start. kwemu
+  never reads the table, so eviction at a quiescent point is invisible to
+  it, the same as if it had happened between two calls.
+- **The failure contract is relative to the table after eviction.** "The
+  slot is left as it was" means as it was when the transaction started.
+  Suppose the requested slot held module A and the compile fails after an
+  eviction: the slot holds kwemu's stub, never a partial new module. No module is
   re-instantiated, so the guest's memory and state are untouched, and the
   modules' own mutable globals need not be carried over. At most one memory
   binding exists at a time.
@@ -317,13 +325,22 @@ free of a slot evicted by a rebuild (below) is ignored silently.
   block is compiled again. The cost is speed only, and G5 measures it.
 - **Quiescence.** This happens inside compile, which is called from kernel
   code, so no interpreted frame can be active (D5).
-- **Failure.** If a new generation cannot be created, compile returns -1
-  and refuses until the next boot, like the JS host's retained-module
-  limit. kwemu keeps interpreting.
-- **Tests.** Several rebuilds, then a failed rebuild, then repeated failed
-  installs. Throughout, the buffer is the same one, guest results match a
-  run without rebuilds, and memory stays under one bound fixed before the
-  test.
+- **Failure.** If creating the new generation (eviction step 4) fails, the
+  slots are already stubs. That compile returns -1, and later compiles
+  refuse until the next boot, like the JS host's retained-module limit.
+  kwemu keeps interpreting.
+- **Tests.**
+  - With the backend still enabled: repeated failed installs that allocate
+    (failing after translation or instantiation) use up the budget and
+    trigger an eviction.
+  - A failed compile into a slot holding a module: without eviction, the
+    slot keeps the module; at an eviction boundary, the slot holds the
+    stub.
+  - Several evictions, then a failed generation creation, which latches
+    refusal.
+  - Throughout, the buffer is the same one, guest results match a run
+    without eviction, and memory stays under one bound fixed before the
+    test.
 
 **Not supported.** Calls back into the kernel (the `TABLE` capability) are
 not supported in N1.
@@ -344,8 +361,9 @@ never stall the guest. Same wasmi version as D6.
   - The total fuel and the wall-clock deadline are checked between slices.
     A module with no host calls therefore still stops within one slice of
     its deadline.
-  - The start function runs under the same policy, as part of
-    instantiation.
+  - Downloaded modules with a wasm start section are rejected in N1. wasmi
+    runs the start function through an ordinary call during instantiation,
+    which offers no resumable slice for checking the deadline.
 
 **Host functions.**
 - A module may import only granted host functions.
@@ -395,20 +413,26 @@ the OS or system frameworks are out of scope.
 **In the build.**
 - All memory mapping in the host goes through one platform function, which
   refuses `PROT_EXEC` and `MAP_JIT`.
-- A link-map audit runs on each final binary (`-Wl,-map` on Apple,
-  `-Wl,-Map` on Android). It lists every object that references `mmap`,
-  `mprotect`, `vm_protect`, `vm_allocate`, `mach_vm_*` or
-  `pthread_jit_write_protect_np`. Each such object is either the platform
-  function or an entry in an audited list, which records the call site and
-  why it cannot request execute.
+- An object-reference audit runs on each final binary.
+  - The link map (`-Wl,-map` on Apple, `-Wl,-Map` on Android) identifies
+    which objects and archive members shipped.
+  - For each of those inputs, the undefined-symbol and relocation lists
+    (`llvm-nm -u`, `llvm-objdump --reloc`) show whether it references
+    `mmap`, `mprotect`, `vm_protect`, `vm_allocate`, `mach_vm_*` or
+    `pthread_jit_write_protect_np`.
+  - Each such object is either the platform function or an entry in an
+    audited list, which records the call site and why it cannot request
+    execute.
 - On iOS, `codesign -d --entitlements` must show neither
   `dynamic-codesigning` nor any JIT entitlement.
 
 **At run time.**
-- Test builds intercept the mapping calls: `-Wl,--wrap=mmap,mmap64,mprotect`
-  for the Android library, and a dyld `__interpose` test dylib on iOS. The
-  iOS interpose covers calls from every image that binds through dyld
-  stubs.
+- Test builds intercept the mapping calls.
+  - **Android:** `-Wl,--wrap=mmap,mmap64,mprotect` for the Android library.
+  - **iOS:** a `__DATA,__interpose` section in the signed test executable
+    itself, or in a signed embedded framework (Apple does not support a
+    standalone dylib in an iOS app bundle). It covers calls from every
+    image that binds through dyld stubs.
 - The interceptor logs and rejects any executable request during three
   phases: boot, live kwemu dispatch and a downloaded-module run.
 - **Positive control.** The same signed test configuration on each device
