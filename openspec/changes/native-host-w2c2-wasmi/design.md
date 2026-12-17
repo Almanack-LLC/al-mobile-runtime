@@ -62,6 +62,11 @@ from `dist/_chunks/core.mjs` in the locked package.
 - Modules are emitted into a 32 KiB buffer.
 - With only `AVAILABLE | MEM32`, modules import only `env.memory`, export
   `f(i64, i64, i64, i64) -> i64`, and hand generic operations back to kwemu.
+- The slots are kwemu's own stub functions. A stub returns "handed back at
+  op 0", so "a slot whose code is not installed is harmless". The table
+  never grows.
+- A module may hold a region of several blocks, with helpers and mutable
+  globals.
 
 ## Goals / Non-Goals
 
@@ -140,9 +145,10 @@ native host has no event loop to give way to.
 1. If the guest is ending, transfer to the root context; the call never
    returns.
 2. Unless `prevDead` is set, park `prev`'s fiber under its task ID.
-3. If `isNew` is set, create a fiber for `next` that calls
-   `ret_from_fork(prev, next)`. If that call ever returns, the guest fails
-   with "task returned from ret_from_fork".
+3. If `isNew` is set, first drop any stale parked fiber for `next`, as the
+   JS host does (`dropStack(resumers, next)`). Then create a fiber for
+   `next` that calls `ret_from_fork(prev, next)`. If that call ever returns,
+   the guest fails with "task returned from ret_from_fork".
 4. Otherwise, look up `next`'s parked fiber. An unknown task fails the
    guest. Resume it so that its own `wasm_switch_to` returns `prev`.
 5. When `prevDead` is set, its stack is never resumed. A dead stack cannot
@@ -182,14 +188,21 @@ A trap has three possible sources:
 In every case the C layer records the reason and transfers to the root
 context on the kernel thread. It never unwinds.
 
-**Stack exhaustion is detected before the guard page.** The generated code
-checks call depth, or the stack pointer against the fiber's limit, at
-function entry, and traps through the normal path while the stack is still
-healthy.
-- wasm2c has this as `WASM_RT_STACK_DEPTH_COUNT`. For w2c2, G1 confirms an
-  equivalent or adds one.
-- The guard page is only a last resort. A fault there is a host bug: the
+**Stack exhaustion is detected before the guard page.** At function entry,
+the generated code compares the stack pointer with a limit for the current
+fiber, and traps through the normal path while the stack is still healthy.
+- **The limit is per fiber.** Each fiber stores its own limit. Every switch
+  sets a thread-local "current limit" to the incoming fiber's value, and
+  traps and reboots reset it.
+- **Why not a counter.** A depth counter such as wasm2c's
+  `WASM_RT_STACK_DEPTH_COUNT` is thread-local. If one is used instead, it is
+  saved and restored on every switch in the same way.
+- **Headroom.** The limit sits above the guard page with room for the
+  deepest C import, Rust device code, wasmi running a kwemu module, and trap
+  reporting. The size is set from G2 measurements.
+- **The guard page is a last resort.** A fault there is a host bug: the
   process aborts with a crash report and is not treated as a guest trap.
+- G1 confirms whether w2c2 can emit such a check, or adds one.
 
 After a trap, the root context releases all fibers of that guest. A new
 boot builds fresh state. G1 confirms that the generated C keeps no static
@@ -225,6 +238,11 @@ that wraps an external buffer. The only one we know of is
      memory;
   3. only as a last resort, `new_static` with a written safety argument
      reviewed by another agent.
+- R17 is a gate: `interp` is not enabled anywhere, not even in tests
+  against a live guest, until task 9.2 has settled the API.
+- With a raw-pointer API, each engine generation makes its own binding.
+  With `new_static`, at most one binding exists at a time: the old
+  generation is dropped before a new one binds (D6).
 - `&mut` access never overlaps in time:
   - interpreted code runs only inside a trampoline call on the kernel
     thread;
@@ -253,7 +271,8 @@ host's order, and any failure returns -1 with the table unchanged:
 
 **Free.** `kw_host_jit_free(slot)` restores the saved original entry at
 once and releases the trampoline. The instance is reclaimed later. A free
-of a slot with nothing saved is logged and ignored, as in the JS host.
+of a slot with nothing saved is logged and ignored, as in the JS host. A
+free of a slot evicted by a rebuild (below) is ignored silently.
 
 **Traps.** A trap during a later call through the slot is a kernel trap
 (D4). It is not a compile failure.
@@ -265,24 +284,35 @@ of a slot with nothing saved is logged and ignored, as in the JS host.
 - Each dispatch increments a counter, which the device acceptance check
   reads.
 
-**Reclamation.** It is bounded by generations.
-- A wasmi `Store` does not free instances, and wasmi 2.x keeps translated
-  functions in an append-only engine code map. So we rebuild the whole
-  `Engine` plus `Store`, not just the `Store`.
-- When freed instances pass a threshold, the next compile call:
-  1. builds a new engine generation;
-  2. re-wraps the same `GuestMemory`;
-  3. re-instantiates the modules still installed, from cached bytes;
-  4. re-binds their trampolines;
-  5. drops the old generation.
-- This happens at a quiescent point: compile is called from kernel code,
-  and no interpreted frame can be active (D5).
-- If a rebuild fails or would exceed the memory bound, compile refuses with
-  -1, like the JS host's retained-module limit, and kwemu keeps
-  interpreting.
-- Tests check that the buffer identity is the same across rebuilds, that
-  live slots keep working through a rebuild, and that memory stays under a
-  bound fixed before the test, across several rebuilds.
+**Reclamation: evict everything, then start a new generation.**
+- **Why a full rebuild.** A wasmi `Store` does not free instances, and wasmi
+  2.x keeps translated functions in an append-only engine code map. So
+  reclamation drops the whole `Engine` plus `Store`.
+- **Budget.** Each generation has a budget: a count of modules and a total
+  of input bytes. Every compile attempt that allocates in the engine
+  counts, including attempts that fail after translation or instantiation.
+- **Eviction.** When the budget is used up, the next compile call:
+  1. restores every installed slot to its saved original entry, which is
+     kwemu's stub;
+  2. releases all trampolines;
+  3. drops the old generation entirely, including its memory binding.
+
+  It then creates a new generation for this compile. No module is
+  re-instantiated, so the guest's memory and state are untouched, and the
+  modules' own mutable globals need not be carried over. At most one memory
+  binding exists at a time.
+- **Why eviction is safe.** By kwemu's contract, a stub hands back at op 0.
+  kwemu then interprets the block until its clock frees the slot and the
+  block is compiled again. The cost is speed only, and G5 measures it.
+- **Quiescence.** This happens inside compile, which is called from kernel
+  code, so no interpreted frame can be active (D5).
+- **Failure.** If a new generation cannot be created, compile returns -1
+  and refuses until the next boot, like the JS host's retained-module
+  limit. kwemu keeps interpreting.
+- **Tests.** Several rebuilds, then a failed rebuild, then repeated failed
+  installs. Throughout, the buffer is the same one, guest results match a
+  run without rebuilds, and memory stays under one bound fixed before the
+  test.
 
 **Not supported.** Calls back into the kernel (the `TABLE` capability) are
 not supported in N1.
@@ -295,12 +325,16 @@ never stall the guest. Same wasmi version as D6.
 
 **Limits.** Every limit is set by the host and enforced:
 - input size: 16 MiB by default;
-- memory and table sizes, and the number of instances and tables, through
+- memory: multi-memory is disabled, so the store's per-memory size cap is
+  the total; table sizes and the number of instances and tables go through
   store limits;
 - call depth, through the engine config;
-- fuel per call;
-- a wall-clock deadline per call, checked when fuel runs out and at each
-  host call.
+- fuel and deadline: execution runs in fuel slices through resumable calls.
+  - The total fuel and the wall-clock deadline are checked between slices.
+    A module with no host calls therefore still stops within one slice of
+    its deadline.
+  - The start function runs under the same policy, as part of
+    instantiation.
 
 **Host functions.**
 - A module may import only granted host functions.
@@ -322,7 +356,8 @@ its source at `e33fa0c`, and checked against Node with differential tests.
 | console / serial | byte queues to the app API |
 | block | bundled `alpine.erofs`, read-only through `pread`; the overlay as in the JS host (in memory, discarded on reboot) |
 | vsock | the guest agent protocol for `spawn`/`exec`, ptys, resize and exit status |
-| net | virtio-net frames into a userspace TCP/IP stack (`smoltcp`) with the JS host's addresses (gateway `10.0.2.2`, DNS `10.0.2.3`, guest `10.0.2.15`). Guest TCP streams and DNS are forwarded through Wisp v1 to the configured proxy, as the JS host's `wispBackend` does. Credentials follow M3 (`Authorization: Bearer`). A rejected credential stops the network, with no retry through any other path. No proxy means no network |
+| net | virtio-net frames into a userspace TCP/IP stack (`smoltcp`) with the JS host's addresses (gateway `10.0.2.2`, DNS `10.0.2.3`, guest `10.0.2.15`). Guest TCP streams go through Wisp v1 to the configured proxy, as the pinned `wispBackend` does. Credentials follow M3 (`Authorization: Bearer`). A rejected credential stops the network, with no retry through any other path. No proxy means no network |
+| DNS | As the pinned `wispBackend` does, the host answers a guest query itself with a synthetic address (it returned `198.18.0.1` in Codex's check) and remembers the name. A later connect to that address sends the original hostname in the Wisp CONNECT, and the proxy resolves it. The host never looks up a guest hostname itself |
 | clock, random, WASI fd calls | OS calls; only the fds the JS host exposes |
 | fb, usb, input, camera, bt, sound, shm | report absent |
 
@@ -342,21 +377,32 @@ nshm extension: `boot`, `spawn`, `write`, `resize`, `read` events,
 
 ### D10. No executable memory, enforced
 
+The claim covers mappings made by the host's own code paths: the generated
+kernel, the C and Rust host, wasmi and the device code. Mappings made by
+the OS or system frameworks are out of scope.
+
 **In the build.**
 - All memory mapping in the host goes through one platform function, which
   refuses `PROT_EXEC` and `MAP_JIT`.
-- A build check lists the imported symbols of the final iOS and Android
-  binaries. It fails if anything outside that platform function imports
-  `mprotect`, `mmap` with an executable flag, `pthread_jit_write_protect_np`
-  or `vm_protect`, unless the use is audited and listed.
+- A link-map audit runs on each final binary (`-Wl,-map` on Apple,
+  `-Wl,-Map` on Android). It lists every object that references `mmap`,
+  `mprotect`, `vm_protect`, `vm_allocate`, `mach_vm_*` or
+  `pthread_jit_write_protect_np`. Each such object is either the platform
+  function or an entry in an audited list, which records the call site and
+  why it cannot request execute.
 - On iOS, `codesign -d --entitlements` must show neither
   `dynamic-codesigning` nor any JIT entitlement.
 
-**At run time.** Test builds wrap `mmap` and `mprotect`: `-Wl,--wrap` on
-Android, and the platform function plus a dyld interpose on iOS. They log
-and fail on any executable request during boot, live kwemu dispatch and a
-downloaded-module run. The executable-region list is also sampled before
-and after each of those phases.
+**At run time.**
+- Test builds intercept the mapping calls: `-Wl,--wrap=mmap,mmap64,mprotect`
+  for the Android library, and a dyld `__interpose` test dylib on iOS. The
+  iOS interpose covers calls from every image that binds through dyld
+  stubs.
+- The interceptor logs and rejects any executable request during three
+  phases: boot, live kwemu dispatch and a downloaded-module run.
+- **Positive control.** The same signed test configuration on each device
+  makes one deliberate `PROT_EXEC` request, which must be logged and
+  rejected. This proves the interceptor is active in that configuration.
 
 ### D11. Build and tests
 

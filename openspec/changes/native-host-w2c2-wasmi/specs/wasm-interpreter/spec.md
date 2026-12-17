@@ -91,10 +91,15 @@ once; the module's memory MAY be reclaimed later. [unverified]
 - **WHEN** compile gets slot 0, a slot beyond the table, a length of 0 or above 1 MiB, or a range outside memory
 - **THEN** it returns -1 and the table is unchanged
 
+#### Scenario: Eviction keeps results
+
+- **WHEN** reclamation evicts all installed modules during a guest workload
+- **THEN** the workload's output matches a run without eviction, and evicted slots hold their original entries
+
 #### Scenario: Long run does not leak
 
 - **WHEN** a workload compiles and frees modules for 30 minutes, across several reclamation rounds
-- **THEN** interpreter memory stays under a bound fixed before the test, live slots keep working through each round, and the guest memory buffer is the same buffer throughout
+- **THEN** interpreter memory stays under a bound fixed before the test, the guest keeps producing correct results through each round, and the guest memory buffer is the same buffer throughout
 
 ### Requirement: Invalid kwemu modules fail safely
 
@@ -109,13 +114,13 @@ interpreter. [unverified]
 
 ### Requirement: Traps inside kwemu modules
 
-A trap while interpreting a kwemu module SHALL be reported to the kernel as a
+A trap during dispatch of an installed kwemu module SHALL be reported to the kernel as a
 kernel trap (the native-kernel-host trap requirement). Writes made before the
 trap SHALL NOT be undone, and the block SHALL NOT be re-run. [decision]
 
 #### Scenario: Out-of-bounds in a module
 
-- **WHEN** an interpreted module accesses memory beyond the guest memory size
+- **WHEN** an installed module, called through its slot, accesses memory beyond the guest memory size
 - **THEN** the guest ends with a reported trap and the app process keeps running
 
 ### Requirement: Downloaded modules are isolated
@@ -135,6 +140,11 @@ call depth, fuel and wall-clock time SHALL be limited by host settings.
 
 - **WHEN** a downloaded module loops forever
 - **THEN** it is stopped when its fuel or wall-clock limit is reached, and the guest and app keep running
+
+#### Scenario: Deadline with fuel left
+
+- **WHEN** a module with no imports runs past its wall-clock deadline while total fuel remains
+- **THEN** it is stopped within one fuel slice of the deadline
 
 #### Scenario: Oversized input
 

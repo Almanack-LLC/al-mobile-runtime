@@ -34,9 +34,9 @@ A failed gate stops the change. Record what failed in
   - the overlong `call_indirect` encoding and multivalue work;
   - the generated C has no static mutable state.
   Verify: the test passes on macOS. If w2c2 fails, record why, build the wasm2c runtime adapter (memory, table entries, traps), and repeat 2.1–2.2.
-- [ ] 2.3 Confirm or add a stack-depth or stack-pointer check at function entry in the generated code (design D4). Verify: a test module that recurses without limit traps through the normal path, not at the guard page.
+- [ ] 2.3 Confirm or add a per-fiber stack-pointer (or saved/restored depth) check at function entry in the generated code, with headroom for imports, wasmi and trap reporting (design D4). Verify: a module that recurses without limit traps through the normal path, not at the guard page; with one fiber parked deep and another exhausting its stack, only the running fiber traps and a reboot works.
 - [ ] 2.4 Write the C import layer and the Rust boundary (design D2): every import is C; Rust runs under `catch_unwind` and returns a status; only C performs a trap or an exit. Verify: a test whose Rust import panics ends with a reported trap, and a test that inspects parked fibers finds no Rust frame on them.
-- [ ] 2.5 Add the executable-memory build check (design D10): the single platform mapping function, and the symbol audit of the final binaries. Verify: a deliberate `mprotect(PROT_EXEC)` added in a test branch fails the check.
+- [ ] 2.5 Add the executable-memory build check (design D10): the single platform mapping function, and the link-map audit of the final binaries with the audited list. Verify: a deliberate `mprotect(PROT_EXEC)` in a test object fails the check.
 
 ## 3. Fibers, idle wait and traps
 
@@ -45,6 +45,7 @@ A failed gate stops the change. Record what failed in
   - a new task starts in `ret_from_fork(prev, next)`;
   - a resumed task's switch returns `prev`;
   - a dead task is never resumed and its stack is freed before further guest work;
+  - a new task replaces any stale parked fiber with the same ID;
   - an unknown task ends the guest;
   - a switch while the guest is ending goes to the root context.
 - [ ] 3.3 Implement `poll_oneoff`, `sched_yield` and `proc_exit` (design D3). Verify these cases:
@@ -82,24 +83,24 @@ A failed gate stops the change. Record what failed in
 
 - [ ] 6.1 Implement virtio-net with `smoltcp` at the JS host's addresses, and forward TCP streams and DNS through Wisp v1 with the M3 credential (design D8). Add no direct-socket backend. Verify against the M3 Wisp test server:
   - with no proxy, `wget -T 5` fails and the host opens no socket;
-  - with a valid credential, `wget` against an allowed hostname resolves and succeeds;
+  - with a valid credential, `wget` against an allowed hostname succeeds, the test server receives the original hostname, and the host makes no DNS lookup of it;
   - with a wrong credential, it fails, the rejection is reported, and only the rejected handshake is seen.
 
 ## 7. G3: iPhone
 
 - [ ] 7.1 Build an XCFramework and a minimal SwiftUI test app (one console view). Install it on an iPhone with a development signature, and run it without a debugger attached. Verify: the M1 checks pass, and the record names the iPhone model, iOS version, commit SHA and app build.
-- [ ] 7.2 Repeat with a release signature (ad hoc or TestFlight). Run the D10 checks: `codesign -d --entitlements` shows no JIT or dynamic-codesigning entitlement, and the wrapped `mmap`/`mprotect` log no executable request during boot. Verify: both results are recorded.
+- [ ] 7.2 Repeat with a release signature (ad hoc or TestFlight). Run the D10 checks: `codesign -d --entitlements` shows no JIT or dynamic-codesigning entitlement; the interpose's positive control is logged and rejected; no other executable request is logged during boot. Verify: all three results are recorded.
 - [ ] 7.3 On the iPhone, run the 5.3 measurements, the 200-process scenario, `sleep 2`, deep recursion, and panic-and-reboot. Record the RSS peak and any jetsam event. Verify: recorded in `docs/milestones/n1.md`.
 
 ## 8. G4: Android arm64
 
 - [ ] 8.1 Build the arm64 executable with the pinned NDK, and run the M1 checks and the differential command list over `adb shell`. Verify: the record names the device, Android version, commit SHA and binary SHA-256.
-- [ ] 8.2 Build a minimal APK that links the library and boots the guest in-app. Repeat the M1 checks, the 5.3 measurements, deep recursion and panic-and-reboot, against the Node host APK on the same device. Run the D10 runtime check with `-Wl,--wrap`. Verify: recorded in `docs/milestones/n1.md`.
+- [ ] 8.2 Build a minimal APK that links the library and boots the guest in-app. Repeat the M1 checks, the 5.3 measurements, deep recursion and panic-and-reboot, against the Node host APK on the same device. Run the D10 runtime check with `-Wl,--wrap`, including its positive control. Verify: recorded in `docs/milestones/n1.md`.
 
 ## 9. wasmi: kwemu backend and downloaded modules
 
 - [ ] 9.1 On the desktop with Node and V8, capture real kwemu modules under `AVAILABLE | MEM32`: hot integer, memory-access and hand-back blocks. Store their bytes, inputs, return values and memory diffs as small test vectors. Verify: at least 100 modules are captured, and each replays to the same result on V8.
-- [ ] 9.2 Resolve how wasmi accesses guest memory (design D5, R17), in this order:
+- [ ] 9.2 Gate: resolve how wasmi accesses guest memory (design D5, R17) before any `interp` run against a live guest, in this order:
   1. a raw-pointer memory API in wasmi;
   2. a vendored patch adding one;
   3. `new_static` with a written safety argument reviewed by another agent.
@@ -112,23 +113,25 @@ A failed gate stops the change. Record what failed in
   - replace then free, which restores the original entry;
   - pool exhaustion;
   - a trap during a later dispatch, which ends the guest.
-- [ ] 9.4 Implement reclamation by engine generation (design D6). Verify with a test that forces several rebuilds:
+- [ ] 9.4 Implement reclamation by eviction and engine generation, with a budget that counts every allocating attempt (design D6). Verify with a test that forces several evictions, then a failed rebuild, then repeated failed installs:
   - the buffer is the same one throughout;
-  - live slots keep working;
-  - memory stays under a bound fixed before the test;
-  - a rebuild that cannot complete makes compile refuse with -1.
+  - evicted slots hold their original entries, and a later `free` of one is ignored;
+  - guest results match a run without eviction;
+  - memory stays under one bound fixed before the test;
+  - after the failed rebuild, compile refuses with -1.
 - [ ] 9.5 Implement downloaded modules (design D7). Verify with tests for:
   - an ungranted import, whose error names it;
   - input above the size limit;
   - an infinite loop stopped by fuel;
-  - a module stopped by the wall-clock deadline;
-  - a memory limit;
+  - a module with no imports stopped by the deadline while total fuel remains;
+  - a start function held to the same limits;
+  - a memory limit, with multi-memory disabled;
   - a granted host function that stays within its documented bound;
   - modules running on the worker thread, never on the kernel thread.
 - [ ] 9.6 On the iPhone, then the Android arm64 device, run the 9.1 vectors, the 9.5 tests and a live `interp` guest workload. Verify:
   - results match the desktop;
   - at least one live install and dispatch through the kernel table happen with `interp`, and no compile call happens with `off`;
-  - the D10 wrapper logs no executable request during live dispatch or the downloaded-module run.
+  - the D10 interceptor's positive control is rejected, and no other executable request is logged during live dispatch or the downloaded-module run.
   Results are recorded per device.
 
 ## 10. G5: `off` vs `interp`

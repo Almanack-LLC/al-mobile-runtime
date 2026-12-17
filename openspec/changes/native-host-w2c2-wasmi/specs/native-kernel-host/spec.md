@@ -123,6 +123,11 @@ the same process. [unverified]
 - **WHEN** kernel code recurses past the fiber's stack limit
 - **THEN** the guest ends with a stack-exhaustion trap, the app keeps running and the next boot works
 
+#### Scenario: Deep fiber parked
+
+- **WHEN** one task is parked deep in its stack and another task runs until it exhausts its own stack
+- **THEN** only the running task's limit triggers the trap, and a reboot then works
+
 #### Scenario: Host import failure
 
 - **WHEN** a host import fails internally during a call
@@ -178,7 +183,7 @@ SHALL have no network. [decision]
 #### Scenario: Through the proxy
 
 - **WHEN** a Wisp test server is configured and the guest runs `wget` against a hostname it allows
-- **THEN** the name resolves through the proxy, the download succeeds and the test server logs the stream
+- **THEN** the download succeeds, the test server receives the original hostname in the CONNECT, and the host performs no DNS lookup of that name
 
 #### Scenario: Rejected credential
 
