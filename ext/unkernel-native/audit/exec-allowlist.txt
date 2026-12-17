@@ -2,7 +2,7 @@
 # Each line: <regex on archive basename(member)> TAB <symbol> TAB <call site and why it cannot request execute>.
 # Re-audit an entry whenever its input changes version (the Rust toolchain, a crate).
 
--un_platform\.o\)$	mmap	ext/unkernel-native/c/un_platform.c un_platform_map: the platform mapping function; PROT_READ|PROT_WRITE constant, no prot argument, no MAP_JIT.
--un_platform\.o\)$	mprotect	ext/unkernel-native/c/un_platform.c un_platform_guard: PROT_NONE constant (guard pages).
+^libunkernel_(native-[0-9a-f]+\.rlib|host\.a)\([0-9a-f]+-un_platform\.o\)$	mmap	ext/unkernel-native/c/un_platform.c un_platform_map: the platform mapping function; PROT_READ|PROT_WRITE constant, no prot argument, no MAP_JIT.
+^libunkernel_(native-[0-9a-f]+\.rlib|host\.a)\([0-9a-f]+-un_platform\.o\)$	mprotect	ext/unkernel-native/c/un_platform.c un_platform_guard: PROT_NONE constant (guard pages).
 ^libstd-[0-9a-f]+\.rlib\(std-[0-9a-f]+\.std\.[0-9a-f]+-cgu\.\d+\.rcgu\.o\)$	mmap	Rust 1.99.1 library/std/src/sys/pal/unix/stack_overflow.rs:221 and :523: signal alt-stack and main-thread guard page, PROT_READ|PROT_WRITE constant.
 ^libstd-[0-9a-f]+\.rlib\(std-[0-9a-f]+\.std\.[0-9a-f]+-cgu\.\d+\.rcgu\.o\)$	mprotect	Rust 1.99.1 library/std/src/sys/pal/unix/stack_overflow.rs:232 and :536: guard pages, PROT_NONE constant.

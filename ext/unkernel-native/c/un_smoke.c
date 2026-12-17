@@ -136,7 +136,11 @@ int un_smoke_recurse_bounded(UnSmoke* s, size_t stack_size, size_t headroom, uin
     size_t page = un_platform_page_size();
     size_t total = stack_size + page;
     uint8_t* region = un_platform_map(total);
-    if (region == NULL || un_platform_guard(region, page) != 0) return -1;
+    if (region == NULL) return -1;
+    if (un_platform_guard(region, page) != 0) {
+        un_platform_unmap(region, total);
+        return -1;
+    }
     uint8_t* lo = region + page;
 
     pthread_attr_t attr;
