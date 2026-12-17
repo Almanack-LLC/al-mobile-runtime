@@ -1,0 +1,18 @@
+[package]
+name = "unkernel-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "N1: the unkernel kernel translated to C with w2c2, hosted natively (openspec/changes/native-host-w2c2-wasmi)"
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[build-dependencies]
+cc = { version = "1.2", features = ["parallel"] }
+sha2 = "0.10"
+
+[dependencies]
+libc = "0.2"

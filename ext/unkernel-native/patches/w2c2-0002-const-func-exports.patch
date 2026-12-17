@@ -1,0 +1,39 @@
+diff --git a/w2c2/c.c b/w2c2/c.c
+index bd2ef61..4216b03 100644
+--- a/w2c2/c.c
++++ b/w2c2/c.c
+@@ -6706,7 +6706,7 @@ wasmCWriteModuleFunctionExportsArray(
+         }
+     }
+ 
+-    wasmOutputString(file, "wasmFuncExport ");
++    wasmOutputString(file, "const wasmFuncExport ");
+     wasmCWriteModuleName(file, moduleName);
+     wasmOutputString(file, "FuncExports[");
+     wasmOutputU32(file, functionExportCount + 1);
+diff --git a/w2c2/w2c2_base.h b/w2c2/w2c2_base.h
+index 4bbf249..75800ed 100644
+--- a/w2c2/w2c2_base.h
++++ b/w2c2/w2c2_base.h
+@@ -2041,7 +2041,7 @@ typedef struct wasmFuncExport {
+ typedef void* (*wasmImportResolver)(WasmName module, WasmName name);
+ 
+ struct wasmModuleInstance {
+-    wasmFuncExport* funcExports;
++    const wasmFuncExport* funcExports;
+     wasmImportResolver resolveImports;
+     struct wasmModuleInstance* (*newChild)(struct wasmModuleInstance* self);
+     void (*freeChild)(struct wasmModuleInstance* child);
+diff --git a/wasi/wasi.c b/wasi/wasi.c
+index 4df13a9..bef04fb 100644
+--- a/wasi/wasi.c
++++ b/wasi/wasi.c
+@@ -7399,7 +7399,7 @@ i4_wasi12_threadX2Dspawn(
+ 
+     ThreadStartArg *threadStartArg = NULL;
+     U32 threadID = 0;
+-    wasmFuncExport* funcExport = instance->funcExports;
++    const wasmFuncExport* funcExport = instance->funcExports;
+     wasmFunc startFunc = NULL;
+ 
+     WASI_TRACE(("thread-spawn(startArg=%d)", startArg));

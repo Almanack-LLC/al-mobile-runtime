@@ -1,0 +1,35 @@
+diff --git a/w2c2/c.c b/w2c2/c.c
+index a50f575..bd2ef61 100644
+--- a/w2c2/c.c
++++ b/w2c2/c.c
+@@ -4782,6 +4782,13 @@ wasmCWriteFunctionBody(
+     wasmOutputString(file, "Instance* i = (");
+     wasmCWriteModuleName(file, moduleName);
+     wasmOutputString(file, "Instance*)instance;\n");
++    /* Embedder hook at function entry, e.g. for a stack-depth check.
++     * It is placed among the declarations, so it must expand to a
++     * declaration (or nothing). */
++    if (pretty) {
++        wasmOutputString(file, indentation);
++    }
++    wasmOutputString(file, "W2C2_FUNCTION_ENTRY\n");
+     /* Memory objects remain at fixed addresses for the instance lifetime.
+      * Cache their pointers to avoid reloading instance fields after stores.
+      * Keep data and size in the object:
+diff --git a/w2c2/w2c2_base.h b/w2c2/w2c2_base.h
+index 8a9c81d..4bbf249 100644
+--- a/w2c2/w2c2_base.h
++++ b/w2c2/w2c2_base.h
+@@ -117,6 +117,12 @@ typedef size_t WasmScalarAddress;
+ #define W2C2_LL(x) x ## ll
+ #endif
+ 
++/* Expanded at the entry of every generated function, after the instance
++ * declaration. It must expand to a declaration or nothing. */
++#ifndef W2C2_FUNCTION_ENTRY
++#define W2C2_FUNCTION_ENTRY
++#endif
++
+ /* Prevent infinite loops from being optimized out when compiled as C++ */
+ #ifndef W2C2_LOOP_START
+ #ifdef __cplusplus
