@@ -432,7 +432,11 @@ the OS or system frameworks are out of scope.
   - **iOS:** a `__DATA,__interpose` section in the signed test executable
     itself, or in a signed embedded framework (Apple does not support a
     standalone dylib in an iOS app bundle). It covers calls from every
-    image that binds through dyld stubs.
+    image that binds through dyld stubs. dyld allows interposing only under
+    some process policies, so this coverage is something G3 must
+    demonstrate. If the signed build fails the positive control, the iOS
+    test build uses an audited link-time wrapper of the host's own objects
+    instead.
 - The interceptor logs and rejects any executable request during three
   phases: boot, live kwemu dispatch and a downloaded-module run.
 - **Positive control.** The same signed test configuration on each device

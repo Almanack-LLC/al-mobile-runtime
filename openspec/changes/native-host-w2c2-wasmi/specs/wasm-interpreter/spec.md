@@ -62,7 +62,7 @@ module that imports anything other than `env.memory` SHALL be rejected with
 #### Scenario: Unexpected import
 
 - **WHEN** a module imports `env.table`
-- **THEN** compile returns -1 and the slot keeps its original entry
+- **THEN** compile returns -1 and the slot keeps the entry it had when the compile transaction started
 
 ### Requirement: kwemu install and free protocol
 
@@ -90,12 +90,12 @@ once; the module's memory MAY be reclaimed later. [unverified]
 #### Scenario: WARM fails
 
 - **WHEN** a module traps during its WARM call
-- **THEN** compile returns -1 and S keeps the entry it had before the call
+- **THEN** compile returns -1 and S keeps the entry it had when the compile transaction started
 
 #### Scenario: Bad slot or range
 
 - **WHEN** compile gets slot 0, a slot beyond the table, a length of 0 or above 1 MiB, or a range outside memory
-- **THEN** it returns -1 and the table is unchanged
+- **THEN** it returns -1 and the table is as it was when the compile transaction started
 
 #### Scenario: Eviction keeps results
 
@@ -110,13 +110,13 @@ once; the module's memory MAY be reclaimed later. [unverified]
 ### Requirement: Invalid kwemu modules fail safely
 
 A module that fails to parse, validate or instantiate SHALL make compile return
--1 and leave the slot unchanged. The guest SHALL continue on kwemu's
+-1 and leave the slot as it was when the compile transaction started (after any eviction). The guest SHALL continue on kwemu's
 interpreter. [unverified]
 
 #### Scenario: Corrupt bytes
 
 - **WHEN** compile receives bytes that are not a valid module
-- **THEN** it returns -1, the slot is unchanged and the guest keeps running
+- **THEN** it returns -1, the slot is as it was when the compile transaction started, and the guest keeps running
 
 ### Requirement: Traps inside kwemu modules
 
