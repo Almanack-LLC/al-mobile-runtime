@@ -171,9 +171,11 @@ native host has no event loop to give way to.
    fiber runs next, and by the root context, before it does anything else.
 
 **`wasm_stack_drop(task)`** frees `task`'s parked fiber, if it has one, as
-the JS host's `dropStack` does. The kernel calls it for a task whose stack
-will never be resumed. A parked fiber is not running, so it is freed at
-once. (Found while implementing task 3.2; the JS host has this import.)
+the JS host's `dropStack` does. It is part of the JS host's ABI for kernels
+that import it; the pinned kernel (section 8) does not import it, so the
+host provides it for later kernels. Such a kernel calls it for a task whose
+stack will never be resumed. A parked fiber is not running, so it is freed
+at once. (Found while implementing task 3.2.)
 
 **Where guest code runs.** All guest code runs on fibers, the kernel's
 `_start` included (the boot fiber). The kernel thread's own stack is the
