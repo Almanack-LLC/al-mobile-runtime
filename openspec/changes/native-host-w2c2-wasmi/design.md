@@ -203,7 +203,7 @@ In every case the C layer records the reason and transfers to the root
 context on the kernel thread. It never unwinds.
 
 **Stack exhaustion is detected before the guard page.** At function entry,
-the generated code compares its frame address with a limit for the current
+the generated code compares the stack pointer with a limit for the current
 fiber, and traps through the normal path while the stack is still healthy.
 - **How the check is emitted (G1).** Upstream w2c2 has no function-entry
   hook. This repo's patch 0001 emits `W2C2_FUNCTION_ENTRY` in every
@@ -217,13 +217,20 @@ fiber, and traps through the normal path while the stack is still healthy.
 - **Why not a counter.** A depth counter such as wasm2c's
   `WASM_RT_STACK_DEPTH_COUNT` would also need saving and restoring on every
   switch, and bounds frames by count, not by bytes.
-- **Headroom.** The check runs after the function's prologue has allocated
-  its frame, and the frame address it compares can sit above the stack
-  pointer (on arm64 it is the frame pointer, at the top of the frame). So
-  the limit sits above the guard page with room for the largest generated
-  frame, measured from the stack pointer, plus the deepest C import, Rust
-  device code, wasmi running a kwemu module, and trap reporting. The size
-  is set from G2 measurements.
+- **The real stack pointer, not the frame address.** The check runs after
+  the prologue and reads `sp` (one `mov` on aarch64). A frame address can
+  sit a whole frame above `sp` (on arm64 it is the frame pointer, at the
+  top of the frame), so a frame-address check would let a caller pass with
+  its frame already below the limit, and the callee's pre-check frame
+  would come on top: two frames below the limit. With `sp`, a passing
+  caller has `sp >= limit`, so before any check can fire at most one
+  pre-check frame lies below the limit.
+- **Headroom.** The limit sits above the guard page with room for the
+  largest pre-check frame of any generated function, plus the deepest C
+  import, Rust device code, wasmi running a kwemu module, and trap
+  reporting. For the pinned kernel the largest generated frame is 1,728
+  bytes (G1 build, macOS arm64; measured from the prologues'
+  stack-pointer adjustments). The size is set from G2 measurements.
 - **The guard page is a last resort.** A fault there is a host bug: the
   process aborts with a crash report and is not treated as a guest trap.
 
