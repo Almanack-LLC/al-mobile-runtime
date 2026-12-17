@@ -30,9 +30,10 @@ not replace the Android Node host until the gates pass.
   - links `unkernel.wasm` translated to C by a pinned w2c2;
   - implements the 84 imports natively in place of unkernel's TypeScript host;
   - runs on iOS arm64, Android arm64 and macOS arm64 (the desktop test target).
-- **JSPI replaced by fibers.** `wasm_switch_to` and the other suspending
-  imports switch native stacks. Each suspended kernel task has its own stack
-  and its own trap state.
+- **JSPI replaced by fibers.** `wasm_switch_to` switches native stacks, so
+  each parked kernel task keeps its own stack and stack limit. `poll_oneoff`
+  blocks the kernel thread until a deadline, I/O or a host wakeup;
+  `sched_yield` and `proc_exit` need no stack switch.
 - **Devices.** It provides console/serial, block (the pinned Alpine erofs
   image plus an overlay), entropy, clocks, `poll_oneoff`, vsock (guest agent:
   `spawn`/`exec` and pty sessions) and network. The network goes through

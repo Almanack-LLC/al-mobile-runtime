@@ -110,7 +110,7 @@ A failed gate stops the change. Record what failed in
   - an `env.table` import;
   - a corrupt module;
   - a failed WARM, which leaves the slot unchanged;
-  - replace then free, which restores the original entry;
+  - replace then free, which restores the original entry and returns A's trampoline to the pool (repeated replacement of one slot does not exhaust the pool);
   - pool exhaustion;
   - a trap during a later dispatch, which ends the guest.
 - [ ] 9.4 Implement reclamation by eviction and engine generation, with a budget that counts every allocating attempt (design D6). Verify with a test that forces several evictions, then a failed rebuild, then repeated failed installs:

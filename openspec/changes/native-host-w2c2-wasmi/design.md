@@ -218,6 +218,12 @@ one boot.
 - `GuestMemory` outlives every user of the memory: the generated kernel,
   every interpreter engine generation and every trampoline.
 
+**Only the kernel thread touches guest memory.** This includes virtio
+rings, block and network buffers, and the kernel's IRQ word. I/O threads
+never read or write it: they post completions and interrupt requests to a
+queue and signal the wakeup (D3). The kernel thread applies them when it
+wakes, or in `sched_yield`.
+
 **C access.** The generated C receives the base pointer and size through
 the translator's memory struct. All access from C goes through that raw
 pointer.
@@ -268,6 +274,11 @@ host's order, and any failure returns -1 with the table unchanged:
    original entry only if the slot has none saved, so that replacing a
    module keeps the true original.
 8. Return the cost hint, using the JS host's thresholds.
+
+**Replace.** When compile publishes module B into a slot that holds module
+A, A's trampoline is released back to the pool, A's cached bytes are
+dropped, and A counts as retired toward the generation budget. The saved
+original entry stays the one from before A.
 
 **Free.** `kw_host_jit_free(slot)` restores the saved original entry at
 once and releases the trampoline. The instance is reclaimed later. A free
