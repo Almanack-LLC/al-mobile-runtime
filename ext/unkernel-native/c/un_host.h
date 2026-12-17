@@ -16,7 +16,8 @@ enum {
     UN_TRAP_BASE = 1,                    /* + w2c2 Trap value */
     UN_STACK_EXHAUSTED = 100,
     UN_UNEXPECTED_IMPORT = 101,
-    UN_PROC_EXIT = 102,
+    /* 102 is reserved for UN_GUEST_FATAL (task 3.2). */
+    UN_PROC_EXIT = 103,
 };
 
 /* The root context of the current guest run: a guarded call returns here
@@ -30,6 +31,9 @@ const char* un_last_unexpected_import(void);
 
 void un_unexpected_import(wasmModuleInstance* instance, const char* name)
     __attribute__((noreturn));
+
+/* Transfers to the root context (or fiber end hook) with `reason` (design D3, D4). */
+void un_host_end(int reason) __attribute__((noreturn));
 
 /* Records the exit code and transfers to the root context (design D3). */
 void un_proc_exit_transfer(uint32_t code) __attribute__((noreturn));

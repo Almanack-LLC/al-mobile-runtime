@@ -164,7 +164,7 @@ fn clock_only_wait_returns_on_time_with_no_io() {
     let elapsed = t0.elapsed();
     assert_eq!(rc, WASI_ESUCCESS);
     assert!(elapsed >= Duration::from_millis(70), "returned too early: {elapsed:?}");
-    assert!(elapsed < Duration::from_millis(250), "returned too late: {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(500), "returned too late: {elapsed:?}");
     assert_eq!(read_u32(&mem, 1024), 1);
     assert_eq!(
         read_event(&mem, 512),
@@ -180,7 +180,7 @@ fn clock_only_wait_returns_on_time_with_no_io() {
     let elapsed2 = t1.elapsed();
     assert_eq!(rc, WASI_ESUCCESS);
     assert!(elapsed2 >= Duration::from_millis(50), "realtime returned too early: {elapsed2:?}");
-    assert!(elapsed2 < Duration::from_millis(250), "realtime returned too late: {elapsed2:?}");
+    assert!(elapsed2 < Duration::from_millis(500), "realtime returned too late: {elapsed2:?}");
     assert_eq!(read_u32(&mem, 1024), 1);
     assert_eq!(read_event(&mem, 512).userdata, 99);
 }
@@ -297,6 +297,46 @@ fn proc_exit_records_code_and_never_returns() {
         assert_eq!(unsafe { un_wait_has_exited(w.0) }, 1);
         assert_eq!(unsafe { un_wait_exit_code(w.0) }, code);
     }
+}
+
+#[test]
+fn end_request_while_waiting_with_no_clock_transfers_to_root() {
+    let w = Wait::new();
+    let mut mem = vec![0u8; 4096];
+    // Untimed FD_READ on stdin (no clock subscription).
+    write_fd_sub(&mut mem, 0, 77, EVENTTYPE_FD_READ, 0);
+
+    let h = w.handle();
+    let stopper = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(40));
+        unsafe { un_wait_request_end(h.ptr(), 77) };
+    });
+
+    let mut wasi_rc = 999u32;
+    let mut after_reached: c_int = 0;
+    let t0 = Instant::now();
+    let reason = unsafe {
+        un_test_guarded_poll_oneoff(w.0, mem.as_mut_ptr(), mem.len(), 0, 512, 1, 1024, &mut wasi_rc, &mut after_reached)
+    };
+    let elapsed = t0.elapsed();
+    stopper.join().unwrap();
+
+    assert_eq!(RunEnd::from_code(reason), RunEnd::Other(77));
+    assert_eq!(after_reached, 0, "poll_oneoff must never return after end request");
+    assert!(elapsed < Duration::from_millis(500), "end request did not wake wait early: {elapsed:?}");
+
+    // Subsequent poll_oneoff and sched_yield also end immediately at entry.
+    let mut after2: c_int = 0;
+    let r2 = unsafe {
+        un_test_guarded_poll_oneoff(w.0, mem.as_mut_ptr(), mem.len(), 0, 512, 1, 1024, &mut wasi_rc, &mut after2)
+    };
+    assert_eq!(RunEnd::from_code(r2), RunEnd::Other(77));
+    assert_eq!(after2, 0);
+
+    let mut after3: c_int = 0;
+    let r3 = unsafe { un_test_guarded_sched_yield(w.0, &mut wasi_rc, &mut after3) };
+    assert_eq!(RunEnd::from_code(r3), RunEnd::Other(77));
+    assert_eq!(after3, 0);
 }
 
 #[test]

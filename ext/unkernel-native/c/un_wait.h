@@ -62,6 +62,10 @@ void un_wait_set_drain_cb(UnWaitState* st, un_drain_fn cb, void* ctx);
 void un_wait_post_io(UnWaitState* st);
 void un_wait_post_wakeup(UnWaitState* st);
 void un_wait_set_stdin_queued(UnWaitState* st, size_t bytes);
+/* Requests that the guest end with `reason` (e.g. host stop or trap
+ * elsewhere): wakes any blocked poll_oneoff and transfers to root without
+ * returning, matching the JS host's k.result check. */
+void un_wait_request_end(UnWaitState* st, int reason);
 
 /* Read current counters / exit status. */
 UnWaitStats un_wait_stats(UnWaitState* st);
@@ -81,10 +85,22 @@ uint32_t un_poll_oneoff(
 uint32_t un_sched_yield(UnWaitState* st);
 void un_proc_exit(UnWaitState* st, uint32_t code) __attribute__((noreturn));
 
-/* Guarded helper for testing un_proc_exit from Rust (runs proc_exit inside
+/* Guarded helpers for testing terminal transfers from Rust (run inside
  * un_call_guarded so the C layer performs the longjmp back to root). Sets
- * *after_reached to 1 only if un_proc_exit erroneously returns. */
+ * *after_reached to 1 only if the call erroneously returns. */
 int un_test_guarded_proc_exit(UnWaitState* st, uint32_t code, int* after_reached);
+int un_test_guarded_poll_oneoff(
+    UnWaitState* st,
+    uint8_t* mem,
+    size_t mem_size,
+    uint32_t inp,
+    uint32_t out,
+    uint32_t nsubs,
+    uint32_t nevents,
+    uint32_t* wasi_rc,
+    int* after_reached
+);
+int un_test_guarded_sched_yield(UnWaitState* st, uint32_t* wasi_rc, int* after_reached);
 
 /* Monotonic / thread-CPU clocks in nanoseconds (for tests and measurements). */
 uint64_t un_monotonic_ns(void);

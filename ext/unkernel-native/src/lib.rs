@@ -53,7 +53,7 @@ impl RunEnd {
             0 => RunEnd::Returned,
             100 => RunEnd::StackExhausted,
             101 => RunEnd::UnexpectedImport,
-            102 => RunEnd::ProcExit,
+            103 => RunEnd::ProcExit,
             c if (1..=11).contains(&c) => RunEnd::Trap(TRAPS[(c - 1) as usize]),
             c => RunEnd::Other(c),
         }

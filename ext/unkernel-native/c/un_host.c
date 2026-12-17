@@ -52,6 +52,10 @@ const char* un_last_unexpected_import(void) {
     return un_import_name;
 }
 
+void un_host_end(int reason) {
+    un_end(reason);
+}
+
 void un_proc_exit_transfer(uint32_t code) {
     un_exit_code = code;
     un_end(UN_PROC_EXIT);

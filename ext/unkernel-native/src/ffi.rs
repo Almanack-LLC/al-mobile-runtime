@@ -58,6 +58,7 @@ unsafe extern "C" {
     pub fn un_wait_post_io(st: *mut UnWaitState);
     pub fn un_wait_post_wakeup(st: *mut UnWaitState);
     pub fn un_wait_set_stdin_queued(st: *mut UnWaitState, bytes: usize);
+    pub fn un_wait_request_end(st: *mut UnWaitState, reason: c_int);
     pub fn un_wait_stats(st: *mut UnWaitState) -> UnWaitStats;
     pub fn un_wait_has_exited(st: *mut UnWaitState) -> c_int;
     pub fn un_wait_exit_code(st: *mut UnWaitState) -> u32;
@@ -72,6 +73,22 @@ unsafe extern "C" {
     ) -> u32;
     pub fn un_sched_yield(st: *mut UnWaitState) -> u32;
     pub fn un_test_guarded_proc_exit(st: *mut UnWaitState, code: u32, after_reached: *mut c_int) -> c_int;
+    pub fn un_test_guarded_poll_oneoff(
+        st: *mut UnWaitState,
+        mem: *mut u8,
+        mem_size: usize,
+        inp: u32,
+        out: u32,
+        nsubs: u32,
+        nevents: u32,
+        wasi_rc: *mut u32,
+        after_reached: *mut c_int,
+    ) -> c_int;
+    pub fn un_test_guarded_sched_yield(
+        st: *mut UnWaitState,
+        wasi_rc: *mut u32,
+        after_reached: *mut c_int,
+    ) -> c_int;
     pub fn un_monotonic_ns() -> u64;
     pub fn un_realtime_ns() -> u64;
     pub fn un_thread_cpu_ns() -> u64;

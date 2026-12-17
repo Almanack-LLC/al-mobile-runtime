@@ -20,6 +20,8 @@ struct UnWaitState {
     uint32_t pending_io;
     uint32_t pending_wakeup;
     size_t stdin_queued;
+    int ending;
+    int end_reason;
     int exited;
     uint32_t exit_code;
     UnWaitStats stats;
@@ -164,6 +166,25 @@ void un_wait_set_stdin_queued(UnWaitState* st, size_t bytes) {
     pthread_mutex_unlock(&st->mu);
 }
 
+void un_wait_request_end(UnWaitState* st, int reason) {
+    if (st == NULL) return;
+    pthread_mutex_lock(&st->mu);
+    if (!st->ending) {
+        st->ending = 1;
+        st->end_reason = reason;
+    }
+    pthread_cond_broadcast(&st->cv);
+    pthread_mutex_unlock(&st->mu);
+}
+
+static void transfer_end(int reason, uint32_t exit_code) __attribute__((noreturn));
+static void transfer_end(int reason, uint32_t exit_code) {
+    if (reason == UN_PROC_EXIT) {
+        un_proc_exit_transfer(exit_code);
+    }
+    un_host_end(reason);
+}
+
 UnWaitStats un_wait_stats(UnWaitState* st) {
     pthread_mutex_lock(&st->mu);
     UnWaitStats s = st->stats;
@@ -202,11 +223,12 @@ static size_t eval_ready(
             continue;
         }
         if (s->tag == UN_WASI_EVENTTYPE_FD_READ) {
+            /* Hard-coded standard fds until task 4.1 ports the full WASI fd
+             * table (regular files report remaining bytes; dirs return EBADF). */
             if (s->fd == 0) {
                 if (stdin_queued == 0) continue;
                 ev.nbytes = (uint64_t)stdin_queued;
             } else {
-                /* Only stdin (fd 0) is readable in the unkernel WASI host. */
                 ev.error = UN_WASI_EBADF;
             }
             out[count++] = ev;
@@ -261,10 +283,11 @@ uint32_t un_poll_oneoff(
     if (st == NULL) return UN_WASI_EINVAL;
 
     pthread_mutex_lock(&st->mu);
-    if (st->exited) {
+    if (st->ending) {
+        int reason = st->end_reason;
         uint32_t code = st->exit_code;
         pthread_mutex_unlock(&st->mu);
-        un_proc_exit_transfer(code);
+        transfer_end(reason, code);
     }
     size_t stdin_q = st->stdin_queued;
     pthread_mutex_unlock(&st->mu);
@@ -327,12 +350,13 @@ uint32_t un_poll_oneoff(
     pthread_mutex_lock(&st->mu);
     st->stats.idles++;
     for (;;) {
-        if (st->exited) {
+        if (st->ending) {
+            int reason = st->end_reason;
             uint32_t code = st->exit_code;
             pthread_mutex_unlock(&st->mu);
             if (subs != stack_subs) free(subs);
             if (evs != stack_evs) free(evs);
-            un_proc_exit_transfer(code);
+            transfer_end(reason, code);
         }
         if (st->pending_io > 0 || st->pending_wakeup > 0) {
             st->stats.io_drained += st->pending_io;
@@ -392,10 +416,20 @@ uint32_t un_poll_oneoff(
 
     if (cb != NULL) {
         cb(cb_ctx);
-        pthread_mutex_lock(&st->mu);
-        stdin_q = st->stdin_queued;
-        pthread_mutex_unlock(&st->mu);
     }
+
+    /* Re-check guest ending after wake/drain, matching JS host done(). */
+    pthread_mutex_lock(&st->mu);
+    if (st->ending) {
+        int reason = st->end_reason;
+        uint32_t code = st->exit_code;
+        pthread_mutex_unlock(&st->mu);
+        if (subs != stack_subs) free(subs);
+        if (evs != stack_evs) free(evs);
+        transfer_end(reason, code);
+    }
+    stdin_q = st->stdin_queued;
+    pthread_mutex_unlock(&st->mu);
 
     ready_n = eval_ready(subs, nsubs, stdin_q, evs);
     write_events(mem, out, nevents, evs, ready_n);
@@ -407,10 +441,11 @@ uint32_t un_poll_oneoff(
 uint32_t un_sched_yield(UnWaitState* st) {
     if (st == NULL) return UN_WASI_EINVAL;
     pthread_mutex_lock(&st->mu);
-    if (st->exited) {
+    if (st->ending) {
+        int reason = st->end_reason;
         uint32_t code = st->exit_code;
         pthread_mutex_unlock(&st->mu);
-        un_proc_exit_transfer(code);
+        transfer_end(reason, code);
     }
     st->stats.yields++;
     st->stats.io_drained += st->pending_io;
@@ -424,6 +459,15 @@ uint32_t un_sched_yield(UnWaitState* st) {
     if (cb != NULL) {
         cb(cb_ctx);
     }
+
+    pthread_mutex_lock(&st->mu);
+    if (st->ending) {
+        int reason = st->end_reason;
+        uint32_t code = st->exit_code;
+        pthread_mutex_unlock(&st->mu);
+        transfer_end(reason, code);
+    }
+    pthread_mutex_unlock(&st->mu);
     return UN_WASI_ESUCCESS;
 }
 
@@ -432,6 +476,10 @@ void un_proc_exit(UnWaitState* st, uint32_t code) {
         pthread_mutex_lock(&st->mu);
         st->exited = 1;
         st->exit_code = code;
+        if (!st->ending) {
+            st->ending = 1;
+            st->end_reason = UN_PROC_EXIT;
+        }
         pthread_cond_broadcast(&st->cv);
         pthread_mutex_unlock(&st->mu);
     }
@@ -456,4 +504,57 @@ int un_test_guarded_proc_exit(UnWaitState* st, uint32_t code, int* after_reached
     if (after_reached != NULL) *after_reached = 0;
     GuardedExitArg a = {st, code, after_reached};
     return un_call_guarded(guarded_exit_entry, &a);
+}
+
+typedef struct {
+    UnWaitState* st;
+    uint8_t* mem;
+    size_t mem_size;
+    uint32_t inp, out, nsubs, nevents;
+    uint32_t* wasi_rc;
+    int* after_reached;
+} GuardedPollArg;
+
+static int guarded_poll_entry(void* arg) {
+    GuardedPollArg* a = arg;
+    uint32_t rc = un_poll_oneoff(a->st, a->mem, a->mem_size, a->inp, a->out, a->nsubs, a->nevents);
+    if (a->wasi_rc != NULL) *a->wasi_rc = rc;
+    if (a->after_reached != NULL) *a->after_reached = 1;
+    return UN_OK;
+}
+
+int un_test_guarded_poll_oneoff(
+    UnWaitState* st,
+    uint8_t* mem,
+    size_t mem_size,
+    uint32_t inp,
+    uint32_t out,
+    uint32_t nsubs,
+    uint32_t nevents,
+    uint32_t* wasi_rc,
+    int* after_reached
+) {
+    if (after_reached != NULL) *after_reached = 0;
+    GuardedPollArg a = {st, mem, mem_size, inp, out, nsubs, nevents, wasi_rc, after_reached};
+    return un_call_guarded(guarded_poll_entry, &a);
+}
+
+typedef struct {
+    UnWaitState* st;
+    uint32_t* wasi_rc;
+    int* after_reached;
+} GuardedYieldArg;
+
+static int guarded_yield_entry(void* arg) {
+    GuardedYieldArg* a = arg;
+    uint32_t rc = un_sched_yield(a->st);
+    if (a->wasi_rc != NULL) *a->wasi_rc = rc;
+    if (a->after_reached != NULL) *a->after_reached = 1;
+    return UN_OK;
+}
+
+int un_test_guarded_sched_yield(UnWaitState* st, uint32_t* wasi_rc, int* after_reached) {
+    if (after_reached != NULL) *after_reached = 0;
+    GuardedYieldArg a = {st, wasi_rc, after_reached};
+    return un_call_guarded(guarded_yield_entry, &a);
 }
