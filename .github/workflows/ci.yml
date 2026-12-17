@@ -27,20 +27,31 @@ jobs:
 
       - name: Configure runner temp paths
         run: |
-          echo "CARGO_TARGET_DIR=${RUNNER_TEMP}/cargo-target" >> "$GITHUB_ENV"
           echo "OUT=${RUNNER_TEMP}/out" >> "$GITHUB_ENV"
           SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
 
-      - name: Setup Rust toolchain from rust-toolchain.toml
-        run: rustup toolchain install && rustc --version
-
-      - name: Setup Java & Node via mise
+      - name: Setup toolchain via mise (Java, Node, Rust with mbx)
         uses: jdx/mise-action@v2
         with:
           version: 2026.10.5
           install_args: --yes
+
+      - name: Rust targets and components from rust-toolchain.toml
+        run: rustup toolchain install && rustc --version && mbx doctor
+
+      - name: Locate the mbx cache
+        id: mbx
+        run: echo "dir=$(mbx cache dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache mbx store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.mbx.outputs.dir }}
+          key: mbx-${{ runner.os }}-android-${{ hashFiles('app/ext/node-host/Cargo.lock', 'mise.toml', 'rust-toolchain.toml') }}
+          restore-keys: |
+            mbx-${{ runner.os }}-android-
 
       - name: Install NSH CLI (${{ env.NSH_VERSION }})
         run: |
@@ -69,16 +80,15 @@ jobs:
           path: vendor
           key: vendor-${{ hashFiles('scripts/env.sh') }}
 
-      - name: Cache Cargo registry and target
+      - name: Cache Cargo registry
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            ${{ env.CARGO_TARGET_DIR }}
-          key: cargo-${{ runner.os }}-${{ env.ABI }}-${{ hashFiles('app/ext/node-host/Cargo.lock', 'mise.toml', 'rust-toolchain.toml') }}
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('app/ext/node-host/Cargo.lock') }}
           restore-keys: |
-            cargo-${{ runner.os }}-${{ env.ABI }}-
+            cargo-registry-${{ runner.os }}-
 
       - name: Verify pinned toolchain
         run: mise run check-env
@@ -118,3 +128,62 @@ jobs:
           name: al-mobile-runtime-${{ env.ABI }}-apk
           path: ${{ env.OUT }}/*.apk
           retention-days: 14
+
+  n1-native:
+    name: N1 native host (macOS arm64; iOS and Android library builds)
+    runs-on: macos-15
+    env:
+      ANDROID_NDK_VERSION: 27.3.13750724
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup toolchain via mise (Rust with mbx)
+        uses: jdx/mise-action@v2
+        with:
+          version: 2026.10.5
+          install_args: --yes
+
+      - name: Rust targets and components from rust-toolchain.toml
+        run: rustup toolchain install && rustc --version && mbx doctor
+
+      - name: Locate the mbx cache
+        id: mbx
+        run: echo "dir=$(mbx cache dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache mbx store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.mbx.outputs.dir }}
+          key: mbx-${{ runner.os }}-n1-${{ hashFiles('ext/unkernel-native/Cargo.lock', 'ext/unkernel-native/patches/*', 'scripts/env.sh', 'mise.toml', 'rust-toolchain.toml') }}
+          restore-keys: |
+            mbx-${{ runner.os }}-n1-
+
+      - name: Cache vendor downloads (unkernel.wasm, patched w2c2)
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: n1-vendor-${{ runner.os }}-${{ hashFiles('scripts/env.sh', 'ext/unkernel-native/patches/*') }}
+
+      - name: Configure Android NDK path
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Cache Android NDK r27d
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.ANDROID_NDK_HOME }}
+          key: android-ndk-${{ runner.os }}-${{ env.ANDROID_NDK_VERSION }}
+
+      - name: Install Android NDK r27d
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${ANDROID_NDK_VERSION}"
+
+      - name: N1 fetch, check, test, audit, iOS and Android builds
+        run: mise run n1

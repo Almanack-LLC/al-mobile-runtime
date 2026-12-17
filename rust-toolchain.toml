@@ -1,3 +1,6 @@
 [toolchain]
 channel = "1.99.1"
-targets = ["armv7-linux-androideabi", "aarch64-linux-android"]
+targets = ["armv7-linux-androideabi", "aarch64-linux-android", "aarch64-apple-ios"]
+# llvm-tools: llvm-nm/llvm-objdump for the N1 exec audit (Apple nm cannot
+# read this rustc's objects).
+components = ["llvm-tools"]

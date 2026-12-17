@@ -6,6 +6,6 @@ source "$(dirname "$0")/env.sh"
 "$ROOT/scripts/check-env.sh"
 "$ROOT/scripts/build-aar.sh"
 cd "$ROOT/app"
-# The APK is written to local disk (see CARGO_TARGET_DIR in env.sh).
+# The APK is written to local disk.
 OUT="${OUT:-$HOME/.cache/al-mobile-runtime/out}"
 nsh package App.tsx --target android --abi "$ABI" --out "$OUT" "$@"

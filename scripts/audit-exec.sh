@@ -11,9 +11,11 @@ source "$(dirname "$0")/env.sh"
 crate="$ROOT/ext/unkernel-native"
 probe=0
 [ "${1:-}" = "--probe" ] && probe=1
-export CARGO_TARGET_DIR="$CARGO_TARGET_DIR/n1-audit$([ $probe = 1 ] && echo -probe)"
-map="$CARGO_TARGET_DIR/g1.map"
-mkdir -p "$CARGO_TARGET_DIR"
+# The link map goes to a temporary directory; the build stays in the target
+# mbx manages for this checkout.
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+map="$tmp/g1.map"
 UN_AUDIT_PROBE=$probe cargo rustc --quiet --release --manifest-path "$crate/Cargo.toml" --test g1 -- \
   -C save-temps -C "link-arg=-Wl,-map,$map"
 python3 -I "$ROOT/scripts/audit-exec.py" "$map" "$crate/audit/exec-allowlist.txt"
