@@ -1,11 +1,12 @@
-# Rust 1.99.1, its targets and components are pinned in rust-toolchain.toml.
 # Rust is installed through mise with mr-boxington (mbx), so cargo and C
-# compiles go through mbx's cache locally and in CI.
+# compiles go through mbx's cache locally and in CI. mise selects the
+# toolchain with RUSTUP_TOOLCHAIN, which overrides rust-toolchain.toml, so
+# the targets and components are listed here too; keep both in step.
 [tools]
 java = "temurin-17.0.21.1+2"
 node = "24.24.0"
 mr-boxington = { version = "1.22.0", workflow = "release.yml@refs/heads/main" }
-rust = { version = "1.99.1", mr_boxington = true }
+rust = { version = "1.99.1", mr_boxington = true, targets = "armv7-linux-androideabi,aarch64-linux-android,aarch64-apple-ios", components = "llvm-tools" }
 
 [tasks.check-env]
 description = "Verify pinned Android/NSH/Rust/JDK toolchain"
