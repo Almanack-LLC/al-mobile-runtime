@@ -290,7 +290,8 @@ host's order, and any failure returns -1 with the table unchanged:
 2. Validate the slot exactly as the JS host does.
 3. Validate the range: `0 < len <= 1 MiB`, inside guest memory.
 4. Copy the bytes. Parse and validate them. Reject any import other than
-   `env.memory`, and require the export `f` with the expected type.
+   `env.memory`, and require the export `f` with kwemu's block type,
+   `(i64, i64, i64, i64) -> i64` (`JitFn` in kwemu's `jitcore.zig`).
 5. Instantiate in the current engine generation.
 6. If WARM is set, call `f(0, 0, 0, 0)`. A trap here returns -1, like the JS
    host; writes made before it stay.
@@ -321,11 +322,19 @@ argument and does not dereference it (G1 read of w2c2 `b0df88f`). So one
 static trampoline, `un_kwemu_trampoline(wasmModuleInstance* ctx, a, b, c,
 d)`, serves every interpreted slot of the supported signature.
 - The published entry is `{func = un_kwemu_trampoline, instance = ctx, type
-  = the slot's original type descriptor}`. `ctx` is a host-owned dispatch
-  context whose first member is a `wasmModuleInstance` header; it names the
-  engine generation and the module's typed function. The type descriptor
-  stays valid for as long as the entry can be called, so the checked
-  `call_indirect` type test passes exactly as it did for the original.
+  = &UN_KWEMU_TRAMPOLINE_TYPE}`. `ctx` is a host-owned dispatch context
+  whose first member is a `wasmModuleInstance` header; it names the engine
+  generation and the module's typed function.
+- `UN_KWEMU_TRAMPOLINE_TYPE` is a static `const wasmFuncType` for
+  `(i64, i64, i64, i64) -> i64` (`{4, "jjjj", 1, "j"}`): the trampoline's
+  exact C signature and the type compile step 4 requires of `f`. The slot's
+  original descriptor is not copied: a different original type would let
+  a `call_indirect` of that type pass w2c2's structural check and call the
+  trampoline through an incompatible function-pointer type. With the
+  trampoline's own type, the slot takes `f`'s type, as
+  `WebAssembly.Table.set(slot, f)` does in the JS host; calls of that type
+  pass, any other traps with an indirect-call type mismatch, and the
+  static descriptor outlives every entry.
 - The trampoline is compiled code, so it works on iOS. It is host C, not
   generated code, so it runs no `W2C2_FUNCTION_ENTRY` check; the kernel
   frame that called it has already checked the stack.

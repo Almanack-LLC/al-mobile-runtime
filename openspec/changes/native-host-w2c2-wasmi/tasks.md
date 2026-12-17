@@ -112,7 +112,7 @@ A failed gate stops the change. Record what failed in
   - a corrupt module;
   - a failed WARM, which leaves the slot unchanged;
   - replace then free, which restores the original entry and releases A's context only after B's entry is published (repeated replacement of one slot keeps one live context for it);
-  - a type-mismatched `call_indirect` through an interpreted slot traps exactly as it does for the original entry;
+  - an interpreted slot carries the trampoline's static type `(i64, i64, i64, i64) -> i64`: a `call_indirect` of that type reaches the module, any other type traps with an indirect-call type mismatch;
   - a trap during a later dispatch, which ends the guest.
 - [ ] 9.4 Implement reclamation by eviction and engine generation, with a budget that counts every allocating attempt (design D6). Verify:
   - with the backend enabled, repeated allocating failed installs use up the budget and trigger an eviction;
