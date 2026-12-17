@@ -64,6 +64,7 @@ A failed gate stops the change. Record what failed in
 - [ ] 4.3 Port the vsock guest agent (`spawn`, `exec`, pty, resize, exit status). Verify: `/bin/sh -l` in an 80x24 pty, resized to 100x30, prints `30 100` for `stty size`.
 - [ ] 4.4 Make fb, usb, input, camera, bt, sound and shm report absent. Verify: the guest boots and no `/dev/fb*` exists.
 - [ ] 4.5 Expose the C-ABI app API (design D9) and build the `unkernel-native` macOS CLI on it. Verify: `unkernel-native run -- uname -a` prints `aarch64`, and a line written to an idle shell echoes without waiting for a timer.
+- [ ] 4.6 Extract `unkernel.initrd` and `unkernel.cmdline` from the hash-verified kernel in `build.rs` and embed them; implement the JS host's override rules (design D1, "Boot assets"). Verify: the embedded bytes match `WebAssembly.Module.customSections` on the same file; a boot with no override uses them; a caller's initrd or command line replaces them as in the JS host.
 
 ## 5. G2: desktop boot and differential tests
 
@@ -105,13 +106,13 @@ A failed gate stops the change. Record what failed in
   2. a vendored patch adding one;
   3. `new_static` with a written safety argument reviewed by another agent.
   Verify: the choice and the review are recorded, and a test shows a write from C and a write from wasmi are each visible to the other at the same offset.
-- [ ] 9.3 Implement the compile transaction, `free` and the trampoline pool (design D6). Verify against the 9.1 vectors on macOS, plus unit tests for:
+- [ ] 9.3 Implement the compile transaction, `free`, the single trampoline and the per-slot dispatch contexts (design D6). Verify against the 9.1 vectors on macOS, plus unit tests for:
   - bad slot or range;
   - an `env.table` import;
   - a corrupt module;
   - a failed WARM, which leaves the slot unchanged;
-  - replace then free, which restores the original entry and returns A's trampoline to the pool (repeated replacement of one slot does not exhaust the pool);
-  - pool exhaustion;
+  - replace then free, which restores the original entry and releases A's context only after B's entry is published (repeated replacement of one slot keeps one live context for it);
+  - a type-mismatched `call_indirect` through an interpreted slot traps exactly as it does for the original entry;
   - a trap during a later dispatch, which ends the guest.
 - [ ] 9.4 Implement reclamation by eviction and engine generation, with a budget that counts every allocating attempt (design D6). Verify:
   - with the backend enabled, repeated allocating failed installs use up the budget and trigger an eviction;
