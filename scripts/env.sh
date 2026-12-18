@@ -62,9 +62,10 @@ verify() { # file expected
   [ "$got" = "$2" ] || { echo "SHA-256 mismatch for $1: $got, expected $2" >&2; return 1; }
 }
 
-# Cargo's output lives on local disk: building on the shared volume this
-# checkout may sit on failed with truncated .rlib files.
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/al-mobile-runtime/target}"
+# Cargo goes through mbx (mise.toml: rust with mr_boxington). Do not set
+# CARGO_TARGET_DIR: mbx manages one target per checkout under its own cache
+# on local disk (`mbx cache dir`), which also keeps build output off the
+# shared volume this checkout may sit on (it truncated .rlib files).
 
 # Keep mise/mr-boxington cargo caching enabled by default; pass -march=armv7-a
 # so cc-rs compiles ring's ARMv7 assembly even when CC is wrapped by a cache shim.

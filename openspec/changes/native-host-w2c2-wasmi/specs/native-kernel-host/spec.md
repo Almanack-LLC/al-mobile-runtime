@@ -37,6 +37,12 @@ created at run time. [decision]
 - **WHEN** the pinned `unkernel.wasm` hash does not match the vendored file at build time
 - **THEN** the build fails before generating C
 
+#### Scenario: Bundled boot data
+
+- **GIVEN** the app built from the pinned `unkernel.wasm`
+- **WHEN** the guest boots with no initrd or command line from the caller
+- **THEN** it uses the initrd and command line carried in that file's `unkernel.initrd` and `unkernel.cmdline` sections, as the JS host does
+
 ### Requirement: No JavaScript engine
 
 The native host SHALL run the guest without Node.js, V8, JavaScriptCore or a

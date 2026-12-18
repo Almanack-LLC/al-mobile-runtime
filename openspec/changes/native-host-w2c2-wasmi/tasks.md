@@ -34,20 +34,21 @@ A failed gate stops the change. Record what failed in
   - the overlong `call_indirect` encoding and multivalue work;
   - the generated C has no static mutable state.
   Verify: the test passes on macOS. If w2c2 fails, record why, build the wasm2c runtime adapter (memory, table entries, traps), and repeat 2.1–2.2.
-- [ ] 2.3 Confirm or add a per-fiber stack-pointer (or saved/restored depth) check at function entry in the generated code, with headroom for imports, wasmi and trap reporting (design D4). The headroom covers the largest generated frame measured from the stack pointer (the check runs after the prologue and compares the frame address), plus trap reporting. Verify: a module that recurses without limit traps through the normal path, not at the guard page; with one fiber parked deep and another exhausting its stack, only the running fiber traps and a reboot works.
+- [x] 2.3 Confirm or add a per-fiber stack-pointer (or saved/restored depth) check at function entry in the generated code, with headroom for imports, wasmi and trap reporting (design D4). The check compares the real stack pointer after the prologue, so the headroom covers the largest single pre-check frame plus the host-call and trap reserves. Verify: a module that recurses without limit traps through the normal path, not at the guard page; a large-frame caller at the threshold entering a large-frame callee reports stack exhaustion before the guard page is touched; with one fiber parked deep and another exhausting its stack, only the running fiber traps and a reboot works.
 - [ ] 2.4 Write the C import layer and the Rust boundary (design D2): every import is C; Rust runs under `catch_unwind` and returns a status; only C performs a trap or an exit. Verify: a test whose Rust import panics ends with a reported trap, and a test that inspects parked fibers finds no Rust frame on them.
 - [x] 2.5 Add the executable-memory build check (design D10): the single platform mapping function, and the object-reference audit (link map for what shipped; undefined symbols and relocations per input object) with the audited list. Verify: a deliberate `mprotect(PROT_EXEC)` in a test object fails the check.
 
 ## 3. Fibers, idle wait and traps
 
-- [ ] 3.1 Implement the fiber layer (design D3): guard-paged stacks and an aarch64 switch, or `corosensei` if it builds for `aarch64-apple-ios` and `aarch64-linux-android`. Record the choice and why. Verify: unit tests on macOS arm64 for create, switch, 10,000 switches with stable RSS, and freeing a dead stack from another stack.
-- [ ] 3.2 Implement `wasm_switch_to` as in the pinned JS host. Verify: with a fake kernel module, tests show that
+- [x] 3.1 Implement the fiber layer (design D3): guard-paged stacks and an aarch64 switch, or `corosensei` if it builds for `aarch64-apple-ios` and `aarch64-linux-android`. Record the choice and why. Verify: unit tests on macOS arm64 for create, switch, 10,000 switches with stable RSS, and freeing a dead stack from another stack.
+- [x] 3.2 Implement `wasm_switch_to` as in the pinned JS host. Verify: with a fake kernel module, tests show that
   - a new task starts in `ret_from_fork(prev, next)`;
   - a resumed task's switch returns `prev`;
   - a dead task is never resumed and its stack is freed before further guest work;
   - a new task replaces any stale parked fiber with the same ID;
   - an unknown task ends the guest;
-  - a switch while the guest is ending goes to the root context.
+  - a switch while the guest is ending goes to the root context;
+  - `wasm_stack_drop` frees a parked task's fiber.
 - [x] 3.3 Implement `poll_oneoff`, `sched_yield` and `proc_exit` (design D3). Verify these cases:
   - a ready subscription returns at once;
   - a clock-only wait returns on time with no I/O;
@@ -64,6 +65,7 @@ A failed gate stops the change. Record what failed in
 - [ ] 4.3 Port the vsock guest agent (`spawn`, `exec`, pty, resize, exit status). Verify: `/bin/sh -l` in an 80x24 pty, resized to 100x30, prints `30 100` for `stty size`.
 - [ ] 4.4 Make fb, usb, input, camera, bt, sound and shm report absent. Verify: the guest boots and no `/dev/fb*` exists.
 - [ ] 4.5 Expose the C-ABI app API (design D9) and build the `unkernel-native` macOS CLI on it. Verify: `unkernel-native run -- uname -a` prints `aarch64`, and a line written to an idle shell echoes without waiting for a timer.
+- [ ] 4.6 Extract `unkernel.initrd` and `unkernel.cmdline` from the hash-verified kernel in `build.rs` and embed them; implement the JS host's override rules (design D1, "Boot assets"). Verify: the embedded bytes match `WebAssembly.Module.customSections` on the same file; a boot with no override uses them; a caller's initrd or command line replaces them as in the JS host.
 
 ## 5. G2: desktop boot and differential tests
 
@@ -105,13 +107,13 @@ A failed gate stops the change. Record what failed in
   2. a vendored patch adding one;
   3. `new_static` with a written safety argument reviewed by another agent.
   Verify: the choice and the review are recorded, and a test shows a write from C and a write from wasmi are each visible to the other at the same offset.
-- [ ] 9.3 Implement the compile transaction, `free` and the trampoline pool (design D6). Verify against the 9.1 vectors on macOS, plus unit tests for:
+- [ ] 9.3 Implement the compile transaction, `free`, the single trampoline and the per-slot dispatch contexts (design D6). Verify against the 9.1 vectors on macOS, plus unit tests for:
   - bad slot or range;
   - an `env.table` import;
   - a corrupt module;
   - a failed WARM, which leaves the slot unchanged;
-  - replace then free, which restores the original entry and returns A's trampoline to the pool (repeated replacement of one slot does not exhaust the pool);
-  - pool exhaustion;
+  - replace then free, which restores the original entry and releases A's context only after B's entry is published (repeated replacement of one slot keeps one live context for it);
+  - an interpreted slot carries the trampoline's static type `(i64, i64, i64, i64) -> i64`: a `call_indirect` of that type reaches the module, any other type traps with an indirect-call type mismatch;
   - a trap during a later dispatch, which ends the guest.
 - [ ] 9.4 Implement reclamation by eviction and engine generation, with a budget that counts every allocating attempt (design D6). Verify:
   - with the backend enabled, repeated allocating failed installs use up the budget and trigger an eviction;

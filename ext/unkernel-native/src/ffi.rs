@@ -93,3 +93,28 @@ unsafe extern "C" {
     pub fn un_realtime_ns() -> u64;
     pub fn un_thread_cpu_ns() -> u64;
 }
+
+// Fiber layer test harness (c/un_fiber_test.c, task 3.1).
+unsafe extern "C" {
+    pub fn un_test_rss() -> u64;
+    pub fn un_fiber_test_pingpong(rounds: u64, stack_size: usize) -> i64;
+    pub fn un_fiber_test_churn(count: u64, stack_size: usize) -> u64;
+    pub fn un_fiber_test_registers(rounds: c_int) -> c_int;
+    pub fn un_fiber_test_free_dead() -> c_int;
+    pub fn un_fiber_test_protections() -> c_int;
+}
+
+// Task-switching test harness (c/un_guest_test.c, task 3.2).
+unsafe extern "C" {
+    pub fn un_guest_test_run(
+        scen: c_int,
+        smoke: *mut UnSmoke,
+        stack_size: usize,
+        headroom: usize,
+        log: *mut u64,
+        n: usize,
+        nlog: *mut usize,
+        live: *mut usize,
+        message: *mut *const c_char,
+    ) -> c_int;
+}

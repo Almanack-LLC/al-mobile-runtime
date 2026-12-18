@@ -115,9 +115,19 @@ fn main() {
         .file(manifest.join("c/un_host.c"))
         .file(manifest.join("c/un_platform.c"))
         .file(manifest.join("c/un_smoke.c"))
+        .file(manifest.join("c/un_fiber.c"))
+        .file(manifest.join("c/un_fiber_test.c"))
+        .file(manifest.join("c/un_guest.c"))
+        .file(manifest.join("c/un_guest_test.c"))
         .file(manifest.join("c/un_wait.c"))
         .file(&imports_c);
     host.compile("unkernel_host");
+
+    // Assembly: no forced C include (un_hooks.h pulls in C headers).
+    cc::Build::new()
+        .file(manifest.join("c/un_fiber_aarch64.S"))
+        .file(manifest.join("c/un_fiber_test_aarch64.S"))
+        .compile("unkernel_asm");
 
     // Positive control for the executable-memory audit (task 2.5): with
     // UN_AUDIT_PROBE=1 an object that calls mprotect(PROT_EXEC) ships in
