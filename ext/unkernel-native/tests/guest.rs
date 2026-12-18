@@ -56,7 +56,7 @@ fn a_dead_task_is_freed_first_and_never_resumed() {
     // (one fiber, nothing parked, its stack unmapped). Switching to it
     // later is a switch to an unknown task.
     assert_eq!(r.log, [2, 2, 1, 0, 1]);
-    assert_eq!(r.end, RunEnd::Other(102));
+    assert_eq!(r.end, RunEnd::GuestFatal);
     assert_eq!(r.message.as_deref(), Some("switch to unknown task"));
     assert_eq!(r.live, 0);
 }
@@ -77,7 +77,7 @@ fn a_new_task_replaces_a_stale_parked_fiber() {
 #[test]
 fn an_unknown_task_ends_the_guest() {
     let r = run(5, ptr::null_mut(), STACK);
-    assert_eq!(r.end, RunEnd::Other(102));
+    assert_eq!(r.end, RunEnd::GuestFatal);
     assert_eq!(r.message.as_deref(), Some("switch to unknown task"));
     assert!(r.log.is_empty());
     assert_eq!(r.live, 0);
@@ -94,7 +94,7 @@ fn a_switch_while_ending_goes_to_the_root() {
 #[test]
 fn ret_from_fork_returning_ends_the_guest() {
     let r = run(7, ptr::null_mut(), STACK);
-    assert_eq!(r.end, RunEnd::Other(102));
+    assert_eq!(r.end, RunEnd::GuestFatal);
     assert_eq!(r.message.as_deref(), Some("task returned from ret_from_fork"));
     assert!(r.log.is_empty());
 }

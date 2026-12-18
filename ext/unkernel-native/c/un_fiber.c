@@ -90,6 +90,23 @@ void** un_fiber_sp_slot(UnFiber* f) {
     return &f->sp;
 }
 
+size_t un_fiber_backtrace(const UnFiber* f, uintptr_t* out, size_t max) {
+    if (f->map == NULL || f->sp == NULL || max == 0) return 0;
+    uintptr_t lo = un_fiber_stack_lo(f), hi = lo + un_fiber_stack_size(f);
+    const UnSwapFrame* frame = f->sp;
+    size_t n = 0;
+    out[n++] = (uintptr_t)frame->x30; /* back into un_fiber_switch's caller */
+    uintptr_t fp = (uintptr_t)frame->x29;
+    while (n < max && fp >= lo && fp + 16 <= hi && (fp & 15) == 0) {
+        const uintptr_t* rec = (const uintptr_t*)fp; /* {caller fp, return address} */
+        if (rec[1] == 0) break;
+        out[n++] = rec[1];
+        if (rec[0] <= fp) break; /* callers sit higher; 0 ends the chain */
+        fp = rec[0];
+    }
+    return n;
+}
+
 /* Called by un_fiber_boot if a fiber's entry function returns. */
 void un_fiber_returned(void) __attribute__((noreturn));
 void un_fiber_returned(void) {

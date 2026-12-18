@@ -84,3 +84,16 @@ void un_proc_exit_transfer(uint32_t code) {
 uint32_t un_last_exit_code(void) {
     return un_exit_code;
 }
+
+uint64_t un_rs_finish(UnRsStatus s) {
+    switch (s.code) {
+    case UN_RS_OK:
+        return s.value;
+    case UN_RS_END:
+        if (s.reason == UN_PROC_EXIT) un_proc_exit_transfer((uint32_t)s.value);
+        /* A Rust import may not claim a normal return as an ending. */
+        un_end(s.reason == UN_OK ? UN_HOST_PANIC : s.reason);
+    default:
+        un_end(UN_HOST_PANIC);
+    }
+}

@@ -4,6 +4,7 @@
 //! trap layer and stub imports. Fibers, devices and the app API come in
 //! later groups of tasks.md.
 
+pub mod boundary;
 pub mod ffi;
 
 /// Why a guarded run ended (`un_host.h`).
@@ -14,6 +15,8 @@ pub enum RunEnd {
     StackExhausted,
     UnexpectedImport,
     ProcExit,
+    GuestFatal,
+    HostPanic,
     Other(i32),
 }
 
@@ -53,7 +56,9 @@ impl RunEnd {
             0 => RunEnd::Returned,
             100 => RunEnd::StackExhausted,
             101 => RunEnd::UnexpectedImport,
+            102 => RunEnd::GuestFatal,
             103 => RunEnd::ProcExit,
+            104 => RunEnd::HostPanic,
             c if (1..=11).contains(&c) => RunEnd::Trap(TRAPS[(c - 1) as usize]),
             c => RunEnd::Other(c),
         }

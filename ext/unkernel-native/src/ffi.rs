@@ -117,4 +117,8 @@ unsafe extern "C" {
         live: *mut usize,
         message: *mut *const c_char,
     ) -> c_int;
+
+    // Task 2.4 (c/un_guest_test.c).
+    pub fn un_guest_test_backtrace(out: *mut usize, max: usize) -> usize;
+    pub fn un_guest_test_guarded_import(x: u64, value: *mut u64) -> c_int;
 }

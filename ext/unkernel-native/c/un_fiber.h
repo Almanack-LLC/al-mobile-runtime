@@ -36,4 +36,10 @@ size_t un_fiber_stack_size(const UnFiber* f);
  * stack pointer is saved while it is not running. */
 void** un_fiber_sp_slot(UnFiber* f);
 
+/* The return addresses on a parked fiber's stack, innermost first, by its
+ * frame-pointer chain (both aarch64 ABIs keep frame pointers). Returns how
+ * many were found, at most `max`. 0 for a thread fiber. Used by tests to
+ * check that no Rust frame sits on a parked fiber (design D2). */
+size_t un_fiber_backtrace(const UnFiber* f, uintptr_t* out, size_t max);
+
 #endif
