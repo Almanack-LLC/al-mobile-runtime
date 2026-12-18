@@ -17,6 +17,7 @@ enum {
     UN_STACK_EXHAUSTED = 100,
     UN_UNEXPECTED_IMPORT = 101,
     UN_GUEST_FATAL = 102,               /* host-detected guest failure; see un_guest_message */
+    UN_PROC_EXIT = 103,                 /* proc_exit; code from un_last_exit_code */
 };
 
 /* The root context of the current guest run: a guarded call returns here
@@ -38,6 +39,13 @@ const char* un_last_unexpected_import(void);
 
 void un_unexpected_import(wasmModuleInstance* instance, const char* name)
     __attribute__((noreturn));
+
+/* Transfers to the root context (or fiber end hook) with `reason` (design D3, D4). */
+void un_host_end(int reason) __attribute__((noreturn));
+
+/* Records the exit code and transfers to the root context (design D3). */
+void un_proc_exit_transfer(uint32_t code) __attribute__((noreturn));
+uint32_t un_last_exit_code(void);
 
 /* Platform memory (un_platform.c): the only mapping function in the host
  * (design D10). It never maps memory executable. */

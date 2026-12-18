@@ -49,7 +49,7 @@ A failed gate stops the change. Record what failed in
   - an unknown task ends the guest;
   - a switch while the guest is ending goes to the root context;
   - `wasm_stack_drop` frees a parked task's fiber.
-- [ ] 3.3 Implement `poll_oneoff`, `sched_yield` and `proc_exit` (design D3). Verify these cases:
+- [x] 3.3 Implement `poll_oneoff`, `sched_yield` and `proc_exit` (design D3). Verify these cases:
   - a ready subscription returns at once;
   - a clock-only wait returns on time with no I/O;
   - an I/O completion and a host wakeup each end a wait early;
