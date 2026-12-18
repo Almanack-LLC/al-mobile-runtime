@@ -56,7 +56,7 @@ A failed gate stops the change. Record what failed in
   - `sched_yield` drains the queues without switching;
   - `proc_exit` never returns;
   - the kernel thread's CPU time during a 2 s idle wait is recorded.
-- [ ] 3.4 Implement trap handling (design D4). Verify: an out-of-bounds load, an `unreachable`, a bad `call_indirect`, a host-import failure and deep recursion each report their reason; all fibers are released; a second boot in the same process works.
+- [x] 3.4 Implement trap handling (design D4). Verify: an out-of-bounds load, an `unreachable`, a bad `call_indirect`, a host-import failure and deep recursion each report their reason; all fibers are released; a second boot in the same process works.
 
 ## 4. Devices and app API
 

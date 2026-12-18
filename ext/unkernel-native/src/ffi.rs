@@ -121,4 +121,8 @@ unsafe extern "C" {
     // Task 2.4 (c/un_guest_test.c).
     pub fn un_guest_test_backtrace(out: *mut usize, max: usize) -> usize;
     pub fn un_guest_test_guarded_import(x: u64, value: *mut u64) -> c_int;
+
+    // Task 3.4 (c/un_guest_test.c).
+    pub fn un_guest_test_set_fault(fault: c_int, a: u32, b: u32);
+    pub fn un_guest_test_set_kernel(k: *mut UnKernel);
 }
