@@ -229,3 +229,14 @@ static int kernel_start(void* arg) {
 int un_kernel_run_start(UnKernel* k) {
     return un_call_guarded(kernel_start, k);
 }
+
+/* For the fiber tests (c/un_guest_test.c): the smoke instance's stack-limit
+ * field, and `recurse` called with no guarded root, so that a trap ends the
+ * guest running on fibers. */
+uintptr_t* un_smoke_limit_slot(UnSmoke* s) {
+    return &s->instance.common.stackLimit;
+}
+
+uint32_t un_smoke_recurse_unguarded(UnSmoke* s, uint32_t x) {
+    return m5_smokeExport7_recurse(&s->instance, x);
+}

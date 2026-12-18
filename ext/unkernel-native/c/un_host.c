@@ -23,13 +23,33 @@ int un_call_guarded(un_guarded_fn fn, void* arg) {
     return reason;
 }
 
+/* While a guest runs on fibers (un_guest.c), a trap with no guarded call
+ * on the current stack ends the guest through this hook, which switches to
+ * the root fiber instead of jumping across stacks. */
+static _Thread_local un_end_hook_fn un_end_hook;
+static _Thread_local void* un_end_hook_ctx;
+
+void* un_host_enter_fibers(un_end_hook_fn hook, void* ctx) {
+    jmp_buf* outer = un_root;
+    un_root = NULL;
+    un_end_hook = hook;
+    un_end_hook_ctx = ctx;
+    return outer;
+}
+
+void un_host_leave_fibers(void* saved_root) {
+    un_end_hook = NULL;
+    un_end_hook_ctx = NULL;
+    un_root = saved_root;
+}
+
 static void un_end(int reason) __attribute__((noreturn));
 static void un_end(int reason) {
-    if (un_root == NULL) {
-        /* A trap outside any guarded call is a host bug. */
-        abort();
-    }
-    longjmp(*un_root, reason);
+    /* A guarded call on the current stack (always the innermost) first. */
+    if (un_root != NULL) longjmp(*un_root, reason);
+    if (un_end_hook != NULL) un_end_hook(un_end_hook_ctx, reason);
+    /* A trap outside any guarded call or guest is a host bug. */
+    abort();
 }
 
 /* Called by generated code (w2c2_base.h). */
