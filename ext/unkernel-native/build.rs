@@ -117,6 +117,8 @@ fn main() {
         .file(manifest.join("c/un_smoke.c"))
         .file(manifest.join("c/un_fiber.c"))
         .file(manifest.join("c/un_fiber_test.c"))
+        .file(manifest.join("c/un_guest.c"))
+        .file(manifest.join("c/un_guest_test.c"))
         .file(&imports_c);
     host.compile("unkernel_host");
 
