@@ -101,6 +101,20 @@ platform clang.
 - **wasm2c fallback.** If w2c2 fails G1, we switch to WABT wasm2c. That is
   a separate runtime adapter (memory, table entries, traps), not a naming
   shim: wasm2c has its own ABI for each of these.
+- **Boot assets.** w2c2 skips custom sections, but the kernel carries its
+  boot data in them, and the JS host reads them with
+  `WebAssembly.Module.customSections` (`bundledBoot` in the pinned
+  `unkernel/dist/_chunks/core.mjs`). G1 found this gap.
+  - `build.rs` extracts `unkernel.initrd` and `unkernel.cmdline` from the
+    hash-verified `unkernel.wasm` and embeds them as read-only data.
+  - The boot keeps the JS host's override rules: a caller's initrd
+    replaces the bundled one; a caller's command line wins, then the
+    bundled command line (only while the bundled initrd is in use), then
+    the JS host's defaults.
+  - `unkernel.datadisk` is the template for the CLI's optional `--data`
+    path. It is carried forward when that path is in scope, not in N1.
+  - `unkernel.kernel.smp.kwpatch` is for SMP, outside N1's single-core
+    boot.
 
 Alternatives:
 - **WAMR AOT.**
@@ -156,6 +170,21 @@ native host has no event loop to give way to.
    put on a pending-free list instead. That list is drained by whichever
    fiber runs next, and by the root context, before it does anything else.
 
+**`wasm_stack_drop(task)`** frees `task`'s parked fiber, if it has one, as
+the JS host's `dropStack` does. It is part of the JS host's ABI for kernels
+that import it; the pinned kernel (section 8) does not import it, so the
+host provides it for later kernels. Such a kernel calls it for a task whose
+stack will never be resumed. A parked fiber is not running, so it is freed
+at once. (Found while implementing task 3.2.)
+
+**Where guest code runs.** All guest code runs on fibers, the kernel's
+`_start` included (the boot fiber). The kernel thread's own stack is the
+root context: it starts the boot fiber and never runs guest code. A guest
+ends (trap, exit, fatal error) by switching to the root fiber, not by a
+`longjmp` across stacks; the root then frees every fiber. A guarded call
+made on a fiber (for example a WARM call) still traps back to itself on
+the same stack first.
+
 **The other imports:**
 - **`poll_oneoff`** checks the subscriptions. If none is ready, it blocks the
   kernel thread on a condition variable. The wait ends at:
@@ -191,22 +220,39 @@ context on the kernel thread. It never unwinds.
 **Stack exhaustion is detected before the guard page.** At function entry,
 the generated code compares the stack pointer with a limit for the current
 fiber, and traps through the normal path while the stack is still healthy.
-- **The limit is per fiber.** Each fiber stores its own limit. Every switch
-  sets a thread-local "current limit" to the incoming fiber's value, and
-  traps and reboots reset it.
+- **How the check is emitted (G1).** Upstream w2c2 has no function-entry
+  hook. This repo's patch 0001 emits `W2C2_FUNCTION_ENTRY` in every
+  generated function, and the host defines it as the comparison.
+- **The limit is per fiber, stored on the instance.** Patch 0003 adds a
+  `stackLimit` field to w2c2's `wasmModuleInstance`; the check reads
+  `instance->stackLimit`, with no thread-local access. Each fiber stores
+  its own limit, and every switch writes the incoming fiber's value into
+  the kernel instance's field. Traps and reboots reset it. Only the kernel
+  is generated code, so one field serves the whole guest.
 - **Why not a counter.** A depth counter such as wasm2c's
-  `WASM_RT_STACK_DEPTH_COUNT` is thread-local. If one is used instead, it is
-  saved and restored on every switch in the same way.
+  `WASM_RT_STACK_DEPTH_COUNT` would also need saving and restoring on every
+  switch, and bounds frames by count, not by bytes.
+- **The real stack pointer, not the frame address.** The check runs after
+  the prologue and reads `sp` (one `mov` on aarch64). A frame address can
+  sit a whole frame above `sp` (on arm64 it is the frame pointer, at the
+  top of the frame), so a frame-address check would let a caller pass with
+  its frame already below the limit, and the callee's pre-check frame
+  would come on top: two frames below the limit. With `sp`, a passing
+  caller has `sp >= limit`, so before any check can fire at most one
+  pre-check frame lies below the limit.
 - **Headroom.** The limit sits above the guard page with room for the
-  deepest C import, Rust device code, wasmi running a kwemu module, and trap
-  reporting. The size is set from G2 measurements.
+  largest pre-check frame of any generated function, plus the deepest C
+  import, Rust device code, wasmi running a kwemu module, and trap
+  reporting. For the pinned kernel the largest generated frame is 1,728
+  bytes (G1 build, macOS arm64; measured from the prologues'
+  stack-pointer adjustments). The size is set from G2 measurements.
 - **The guard page is a last resort.** A fault there is a host bug: the
   process aborts with a crash report and is not treated as a guest trap.
-- G1 confirms whether w2c2 can emit such a check, or adds one.
 
 After a trap, the root context releases all fibers of that guest. A new
-boot builds fresh state. G1 confirms that the generated C keeps no static
-mutable state that would need resetting.
+boot builds fresh state. The generated C keeps no static mutable state that
+would need resetting: G1 checks this with `nm`, after patch 0002 made
+w2c2's function-export tables `const`.
 
 ### D5. Guest memory: one owner, raw pointers, no Rust references
 
@@ -266,32 +312,63 @@ host's order, and any failure returns -1 with the table unchanged:
 2. Validate the slot exactly as the JS host does.
 3. Validate the range: `0 < len <= 1 MiB`, inside guest memory.
 4. Copy the bytes. Parse and validate them. Reject any import other than
-   `env.memory`, and require the export `f` with the expected type.
+   `env.memory`, and require the export `f` with kwemu's block type,
+   `(i64, i64, i64, i64) -> i64` (`JitFn` in kwemu's `jitcore.zig`).
 5. Instantiate in the current engine generation.
 6. If WARM is set, call `f(0, 0, 0, 0)`. A trap here returns -1, like the JS
    host; writes made before it stay.
-7. Bind `f` to a free trampoline and publish it into `slot`. Save the
-   original entry only if the slot has none saved, so that replacing a
-   module keeps the true original.
+7. Create the slot's dispatch context for `f` and publish the trampoline
+   entry into `slot` (see Trampolines). Save the original entry only if
+   the slot has none saved, so that replacing a module keeps the true
+   original.
 8. Return the cost hint, using the JS host's thresholds.
 
 **Replace.** When compile publishes module B into a slot that holds module
-A, A's trampoline is released back to the pool, A's cached bytes are
-dropped, and A counts as retired toward the generation budget. The saved
-original entry stays the one from before A.
+A, B's entry is published first, then A's dispatch context is released, A's
+cached bytes are dropped, and A counts as retired toward the generation
+budget. The saved original entry stays the one from before A.
 
 **Free.** `kw_host_jit_free(slot)` restores the saved original entry at
-once and releases the trampoline. The instance is reclaimed later. A free
+once, then releases the slot's dispatch context. The instance is reclaimed
+later. A free
 of a slot with nothing saved is logged and ignored, as in the JS host. A
 free of a slot evicted by a rebuild (below) is ignored silently.
 
 **Traps.** A trap during a later call through the slot is a kernel trap
 (D4). It is not a compile failure.
 
-**Trampolines.** A fixed pool of N static C functions,
-`tramp_k(a, b, c, d)`, each calls `dispatch(k, ...)`.
-- They are compiled code, so they work on iOS.
-- When the pool is exhausted, compile returns -1.
+**Trampolines: one static C function, a context per slot.** A checked
+`call_indirect` in the generated kernel calls `entry.func(entry.instance,
+args...)`: it passes the table entry's instance pointer as the first
+argument and does not dereference it (G1 read of w2c2 `b0df88f`). So one
+static trampoline, `un_kwemu_trampoline(wasmModuleInstance* ctx, a, b, c,
+d)`, serves every interpreted slot of the supported signature.
+- The published entry is `{func = un_kwemu_trampoline, instance = ctx, type
+  = &UN_KWEMU_TRAMPOLINE_TYPE}`. `ctx` is a host-owned dispatch context
+  whose first member is a `wasmModuleInstance` header; it names the engine
+  generation and the module's typed function.
+- `UN_KWEMU_TRAMPOLINE_TYPE` is a static `const wasmFuncType` for
+  `(i64, i64, i64, i64) -> i64` (`{4, "jjjj", 1, "j"}`): the trampoline's
+  exact C signature and the type compile step 4 requires of `f`. The slot's
+  original descriptor is not copied: a different original type would let
+  a `call_indirect` of that type pass w2c2's structural check and call the
+  trampoline through an incompatible function-pointer type. With the
+  trampoline's own type, the slot takes `f`'s type, as
+  `WebAssembly.Table.set(slot, f)` does in the JS host; calls of that type
+  pass, any other traps with an indirect-call type mismatch, and the
+  static descriptor outlives every entry.
+- The trampoline is compiled code, so it works on iOS. It is host C, not
+  generated code, so it runs no `W2C2_FUNCTION_ENTRY` check; the kernel
+  frame that called it has already checked the stack.
+- **Ordering.** A context is released only after the slot's original entry
+  (or the replacing module's entry) has been published, so no table entry
+  ever names a released context.
+- **Traps.** The trampoline calls Rust through `extern "C"`; Rust returns a
+  status before any trap transfer, which the trampoline performs (D2).
+- **Bound.** There is no pool to exhaust. The number of live contexts is
+  bounded by the generation budget (below), and eviction releases them all.
+- Kernel entries that were never replaced keep their original function
+  pointers.
 - Each dispatch increments a counter, which the device acceptance check
   reads.
 
@@ -306,7 +383,7 @@ free of a slot evicted by a rebuild (below) is ignored silently.
   the budget is used up, the next compile call first evicts:
   1. it restores every installed slot to its saved original entry, which is
      kwemu's stub;
-  2. it releases all trampolines;
+  2. it releases all dispatch contexts;
   3. it drops the old generation entirely, including its memory binding;
   4. it creates a new generation.
 
@@ -446,8 +523,10 @@ the OS or system frameworks are out of scope.
 ### D11. Build and tests
 
 **Build.**
-- `build.rs` checks the kernel's SHA-256, runs the pinned w2c2 into
-  `OUT_DIR` and compiles the split C with the `cc` crate.
+- `build.rs` checks the kernel's SHA-256 and the w2c2 stamp (commit plus
+  the SHA-256 of this repo's patches), runs the pinned w2c2 into `OUT_DIR`
+  and compiles the split C with the `cc` crate.
+- It also extracts the boot assets (D1) from the same hash-verified file.
 - Generated C is never committed.
 
 **Packaging.**
@@ -486,6 +565,5 @@ Nothing is migrated in N1.
 
 ## Open Questions
 
-- The trampoline pool size N, the generation-rebuild threshold and the
-  memory bound for reclamation. All three are set from G5 data before the
-  long-run test.
+- The generation-rebuild threshold and the memory bound for reclamation.
+  Both are set from G5 data before the long-run test.
