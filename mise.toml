@@ -1,8 +1,12 @@
-# Rust 1.99.1 and Android targets are pinned in rust-toolchain.toml (keeping
-# user-level mise rust wrappers such as mr-boxington intact).
+# Rust is installed through mise with mr-boxington (mbx), so cargo and C
+# compiles go through mbx's cache locally and in CI. mise selects the
+# toolchain with RUSTUP_TOOLCHAIN, which overrides rust-toolchain.toml, so
+# the targets and components are listed here too; keep both in step.
 [tools]
 java = "temurin-17.0.21.1+2"
 node = "24.24.0"
+mr-boxington = { version = "1.22.0", workflow = "release.yml@refs/heads/main" }
+rust = { version = "1.99.1", mr_boxington = true, targets = "armv7-linux-androideabi,aarch64-linux-android,aarch64-apple-ios", components = "llvm-tools" }
 
 [tasks.check-env]
 description = "Verify pinned Android/NSH/Rust/JDK toolchain"
@@ -28,3 +32,40 @@ run = "./scripts/build-aar.sh"
 [tasks.package]
 description = "Build the Android APK for $ABI (default armeabi-v7a)"
 run = "./scripts/package-android.sh"
+
+# N1 native host (openspec/changes/native-host-w2c2-wasmi). Host tests and
+# the audit run on macOS arm64.
+[tasks.n1-fetch]
+description = "N1: fetch the pinned unkernel.wasm and build the patched w2c2 into vendor/"
+run = "./scripts/n1.sh fetch"
+
+[tasks.n1-check-env]
+description = "N1: verify the N1 toolchain and vendored inputs"
+run = "./scripts/check-env.sh --n1"
+
+[tasks.n1-test]
+description = "N1: host tests (G1, fibers, task switching, ...)"
+run = "./scripts/n1.sh test"
+
+[tasks.n1-audit]
+description = "N1: executable-memory audit passes, and its probe fails"
+run = "./scripts/n1.sh audit"
+
+[tasks.n1-build-ios]
+description = "N1: library build for aarch64-apple-ios"
+run = "./scripts/n1.sh build-ios"
+
+[tasks.n1-build-android]
+description = "N1: library build for aarch64-linux-android"
+run = "./scripts/n1.sh build-android"
+
+[tasks.n1]
+description = "N1: fetch, check, test, audit, iOS and Android library builds"
+run = [
+  "./scripts/n1.sh fetch",
+  "./scripts/check-env.sh --n1",
+  "./scripts/n1.sh test",
+  "./scripts/n1.sh audit",
+  "./scripts/n1.sh build-ios",
+  "./scripts/n1.sh build-android",
+]
