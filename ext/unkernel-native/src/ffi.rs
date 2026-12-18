@@ -47,3 +47,18 @@ unsafe extern "C" {
     pub fn un_fiber_test_free_dead() -> c_int;
     pub fn un_fiber_test_protections() -> c_int;
 }
+
+// Task-switching test harness (c/un_guest_test.c, task 3.2).
+unsafe extern "C" {
+    pub fn un_guest_test_run(
+        scen: c_int,
+        smoke: *mut UnSmoke,
+        stack_size: usize,
+        headroom: usize,
+        log: *mut u64,
+        n: usize,
+        nlog: *mut usize,
+        live: *mut usize,
+        message: *mut *const c_char,
+    ) -> c_int;
+}

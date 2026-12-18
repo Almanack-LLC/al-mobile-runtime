@@ -34,14 +34,14 @@ A failed gate stops the change. Record what failed in
   - the overlong `call_indirect` encoding and multivalue work;
   - the generated C has no static mutable state.
   Verify: the test passes on macOS. If w2c2 fails, record why, build the wasm2c runtime adapter (memory, table entries, traps), and repeat 2.1–2.2.
-- [ ] 2.3 Confirm or add a per-fiber stack-pointer (or saved/restored depth) check at function entry in the generated code, with headroom for imports, wasmi and trap reporting (design D4). The check compares the real stack pointer after the prologue, so the headroom covers the largest single pre-check frame plus the host-call and trap reserves. Verify: a module that recurses without limit traps through the normal path, not at the guard page; a large-frame caller at the threshold entering a large-frame callee reports stack exhaustion before the guard page is touched; with one fiber parked deep and another exhausting its stack, only the running fiber traps and a reboot works.
+- [x] 2.3 Confirm or add a per-fiber stack-pointer (or saved/restored depth) check at function entry in the generated code, with headroom for imports, wasmi and trap reporting (design D4). The check compares the real stack pointer after the prologue, so the headroom covers the largest single pre-check frame plus the host-call and trap reserves. Verify: a module that recurses without limit traps through the normal path, not at the guard page; a large-frame caller at the threshold entering a large-frame callee reports stack exhaustion before the guard page is touched; with one fiber parked deep and another exhausting its stack, only the running fiber traps and a reboot works.
 - [ ] 2.4 Write the C import layer and the Rust boundary (design D2): every import is C; Rust runs under `catch_unwind` and returns a status; only C performs a trap or an exit. Verify: a test whose Rust import panics ends with a reported trap, and a test that inspects parked fibers finds no Rust frame on them.
 - [x] 2.5 Add the executable-memory build check (design D10): the single platform mapping function, and the object-reference audit (link map for what shipped; undefined symbols and relocations per input object) with the audited list. Verify: a deliberate `mprotect(PROT_EXEC)` in a test object fails the check.
 
 ## 3. Fibers, idle wait and traps
 
 - [x] 3.1 Implement the fiber layer (design D3): guard-paged stacks and an aarch64 switch, or `corosensei` if it builds for `aarch64-apple-ios` and `aarch64-linux-android`. Record the choice and why. Verify: unit tests on macOS arm64 for create, switch, 10,000 switches with stable RSS, and freeing a dead stack from another stack.
-- [ ] 3.2 Implement `wasm_switch_to` as in the pinned JS host. Verify: with a fake kernel module, tests show that
+- [x] 3.2 Implement `wasm_switch_to` as in the pinned JS host. Verify: with a fake kernel module, tests show that
   - a new task starts in `ret_from_fork(prev, next)`;
   - a resumed task's switch returns `prev`;
   - a dead task is never resumed and its stack is freed before further guest work;
