@@ -1,4 +1,4 @@
-/* Standalone WASI fd/args/clocks/random, console, and serial module
+/* Standalone WASI fd/args/clocks/random and console module
  * (design D8, task 4.1). Pure C, matching core.mjs. */
 #include "un_wasi.h"
 
@@ -9,8 +9,6 @@
 #define MAX_PREOPEN_FILES 16
 #define MAX_OPEN_FDS 64
 #define STDERR_CAP 4096u
-#define SERIAL_MAX_PORTS 8u
-#define SERIAL_TX_WINDOW 65536u
 
 /* ---- byte queue helper ------------------------------------------------ */
 
@@ -198,12 +196,12 @@ int un_wasi_push_stdin(UnWasi* w, const uint8_t* data, size_t len) {
     if (w == NULL || (len > 0 && data == NULL)) return -1;
     pthread_mutex_lock(&w->mu);
     int rc = bq_push(&w->stdin_q, data, len);
-    size_t queued = w->stdin_q.len;
-    UnWaitState* wait = w->wait;
-    pthread_mutex_unlock(&w->mu);
-    if (rc == 0 && wait != NULL) {
-        un_wait_set_stdin_queued(wait, queued);
+    /* Publish while holding w->mu (lock order: w->mu -> wait->mu) so
+     * concurrent push/read cannot publish a stale count to poll_oneoff. */
+    if (rc == 0 && w->wait != NULL) {
+        un_wait_set_stdin_queued(w->wait, w->stdin_q.len);
     }
+    pthread_mutex_unlock(&w->mu);
     return rc;
 }
 
@@ -292,6 +290,8 @@ uint32_t un_wasi_clock_time_get(
         return UN_WASI_ESUCCESS;
     }
     if (id > UN_WASI_CLOCK_THREAD_CPUTIME) return UN_WASI_EINVAL;
+    /* Note: when network polling is wired (group 6), poll before reading
+     * the monotonic clock, matching core.mjs clock_time_get. */
     write_u64_le(mem + time_ptr, un_monotonic_ns());
     return UN_WASI_ESUCCESS;
 }
@@ -387,12 +387,11 @@ uint32_t un_wasi_fd_read(
             total += (uint32_t)got;
             if (got < len) break;
         }
-        size_t remaining = w->stdin_q.len;
-        UnWaitState* wait = w->wait;
-        pthread_mutex_unlock(&w->mu);
-        if (wait != NULL) {
-            un_wait_set_stdin_queued(wait, remaining);
+        /* Publish while holding w->mu (lock order: w->mu -> wait->mu). */
+        if (w->wait != NULL) {
+            un_wait_set_stdin_queued(w->wait, w->stdin_q.len);
         }
+        pthread_mutex_unlock(&w->mu);
         if (total == 0 && n > 0) return UN_WASI_EAGAIN;
         write_u32_le(mem + nread_ptr, total);
         return UN_WASI_ESUCCESS;
@@ -536,170 +535,4 @@ uint32_t un_wasi_path_open(
         }
     }
     return UN_WASI_EMFILE;
-}
-
-/* ---- Serial device ---------------------------------------------------- */
-
-typedef struct {
-    int attached;
-    int open;
-    int hung;
-    uint32_t gen;
-    uint32_t baud;
-    uint32_t cfg;
-    uint32_t signals;
-    uint32_t levels;
-    uint32_t events;
-    size_t tx_out;
-    ByteQueue rx;
-    ByteQueue tx;
-} SerialPort;
-
-struct UnSerial {
-    pthread_mutex_t mu;
-    uint32_t nports;
-    SerialPort ports[SERIAL_MAX_PORTS];
-};
-
-UnSerial* un_serial_new(uint32_t nports) {
-    if (nports > SERIAL_MAX_PORTS) return NULL;
-    UnSerial* s = calloc(1, sizeof *s);
-    if (s == NULL) return NULL;
-    if (pthread_mutex_init(&s->mu, NULL) != 0) {
-        free(s);
-        return NULL;
-    }
-    s->nports = nports;
-    return s;
-}
-
-void un_serial_free(UnSerial* s) {
-    if (s == NULL) return;
-    for (uint32_t i = 0; i < s->nports; i++) {
-        bq_free(&s->ports[i].rx);
-        bq_free(&s->ports[i].tx);
-    }
-    pthread_mutex_destroy(&s->mu);
-    free(s);
-}
-
-int un_serial_host_attach(UnSerial* s, uint32_t port, int attached) {
-    if (s == NULL || port >= s->nports) return -1;
-    pthread_mutex_lock(&s->mu);
-    s->ports[port].attached = attached ? 1 : 0;
-    if (!attached) {
-        s->ports[port].hung = s->ports[port].open;
-    }
-    pthread_mutex_unlock(&s->mu);
-    return 0;
-}
-
-int un_serial_host_push_rx(UnSerial* s, uint32_t port, const uint8_t* data, size_t len) {
-    if (s == NULL || port >= s->nports || (len > 0 && data == NULL)) return -1;
-    pthread_mutex_lock(&s->mu);
-    int rc = bq_push(&s->ports[port].rx, data, len);
-    pthread_mutex_unlock(&s->mu);
-    return rc;
-}
-
-size_t un_serial_host_take_tx(UnSerial* s, uint32_t port, uint8_t* dst, size_t cap) {
-    if (s == NULL || port >= s->nports || (cap > 0 && dst == NULL)) return 0;
-    pthread_mutex_lock(&s->mu);
-    SerialPort* p = &s->ports[port];
-    size_t n = bq_pop(&p->tx, dst, cap);
-    if (n <= p->tx_out) p->tx_out -= n;
-    else p->tx_out = 0;
-    pthread_mutex_unlock(&s->mu);
-    return n;
-}
-
-int32_t un_serial_init(UnSerial* s) {
-    if (s == NULL || s->nports == 0) return -19; /* -ENODEV */
-    return (int32_t)s->nports;
-}
-
-int32_t un_serial_open(UnSerial* s, uint32_t port) {
-    if (s == NULL || port >= s->nports) return -19;
-    pthread_mutex_lock(&s->mu);
-    SerialPort* p = &s->ports[port];
-    if (!p->attached) {
-        pthread_mutex_unlock(&s->mu);
-        return -19;
-    }
-    p->open = 1;
-    p->gen++;
-    p->hung = 0;
-    p->rx.head = p->rx.len = 0;
-    p->tx.head = p->tx.len = 0;
-    p->tx_out = 0;
-    p->events = 0;
-    pthread_mutex_unlock(&s->mu);
-    return 0;
-}
-
-void un_serial_close(UnSerial* s, uint32_t port) {
-    if (s == NULL || port >= s->nports) return;
-    pthread_mutex_lock(&s->mu);
-    SerialPort* p = &s->ports[port];
-    p->open = 0;
-    p->hung = 0;
-    p->rx.head = p->rx.len = 0;
-    p->tx.head = p->tx.len = 0;
-    p->tx_out = 0;
-    p->events = 0;
-    pthread_mutex_unlock(&s->mu);
-}
-
-void un_serial_config(UnSerial* s, uint32_t port, uint32_t baud, uint32_t cfg) {
-    if (s == NULL || port >= s->nports) return;
-    pthread_mutex_lock(&s->mu);
-    s->ports[port].baud = baud;
-    s->ports[port].cfg = cfg;
-    pthread_mutex_unlock(&s->mu);
-}
-
-int32_t un_serial_write(UnSerial* s, uint8_t* mem, size_t mem_size, uint32_t port, uint32_t buf, int32_t len) {
-    if (s == NULL || port >= s->nports || len <= 0) return 0;
-    if (mem == NULL || !range_ok(mem_size, buf, (size_t)len)) return 0;
-    pthread_mutex_lock(&s->mu);
-    SerialPort* p = &s->ports[port];
-    if (!p->open || p->hung) {
-        pthread_mutex_unlock(&s->mu);
-        return len;
-    }
-    size_t room = SERIAL_TX_WINDOW > p->tx_out ? SERIAL_TX_WINDOW - p->tx_out : 0;
-    size_t n = (size_t)len < room ? (size_t)len : room;
-    if (n > 0) {
-        if (bq_push(&p->tx, mem + buf, n) != 0) n = 0;
-        else p->tx_out += n;
-    }
-    pthread_mutex_unlock(&s->mu);
-    return (int32_t)n;
-}
-
-int32_t un_serial_read(UnSerial* s, uint8_t* mem, size_t mem_size, uint32_t port, uint32_t buf, int32_t max) {
-    if (s == NULL || port >= s->nports || max <= 0) return 0;
-    if (mem == NULL || !range_ok(mem_size, buf, (size_t)max)) return 0;
-    pthread_mutex_lock(&s->mu);
-    size_t n = bq_pop(&s->ports[port].rx, mem + buf, (size_t)max);
-    pthread_mutex_unlock(&s->mu);
-    return (int32_t)n;
-}
-
-void un_serial_set_signals(UnSerial* s, uint32_t port, uint32_t signals) {
-    if (s == NULL || port >= s->nports) return;
-    pthread_mutex_lock(&s->mu);
-    s->ports[port].signals = signals & 7u;
-    pthread_mutex_unlock(&s->mu);
-}
-
-uint32_t un_serial_status(UnSerial* s, uint32_t port) {
-    if (s == NULL || port >= s->nports) return 0;
-    pthread_mutex_lock(&s->mu);
-    SerialPort* p = &s->ports[port];
-    int empty = !p->open || p->hung || p->tx_out == 0;
-    uint32_t st = p->levels | (p->attached ? 16u : 0u) | (empty ? 32u : 0u) | p->events;
-    p->events = 0;
-    pthread_mutex_unlock(&s->mu);
-    return st;
 }

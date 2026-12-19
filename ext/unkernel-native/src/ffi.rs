@@ -151,14 +151,9 @@ unsafe extern "C" {
     pub fn un_boot_resolve(overrides: *const UnBootOverrides, out: *mut UnBootConfig);
 }
 
-// Standalone WASI + console + serial module (c/un_wasi.{h,c}, task 4.1).
+// Standalone WASI + console module (c/un_wasi.{h,c}, task 4.1).
 #[repr(C)]
 pub struct UnWasi {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub struct UnSerial {
     _private: [u8; 0],
 }
 
@@ -227,18 +222,4 @@ unsafe extern "C" {
         fdflags: u32,
         opened_ptr: u32,
     ) -> u32;
-
-    pub fn un_serial_new(nports: u32) -> *mut UnSerial;
-    pub fn un_serial_free(s: *mut UnSerial);
-    pub fn un_serial_host_attach(s: *mut UnSerial, port: u32, attached: c_int) -> c_int;
-    pub fn un_serial_host_push_rx(s: *mut UnSerial, port: u32, data: *const u8, len: usize) -> c_int;
-    pub fn un_serial_host_take_tx(s: *mut UnSerial, port: u32, dst: *mut u8, cap: usize) -> usize;
-    pub fn un_serial_init(s: *mut UnSerial) -> i32;
-    pub fn un_serial_open(s: *mut UnSerial, port: u32) -> i32;
-    pub fn un_serial_close(s: *mut UnSerial, port: u32);
-    pub fn un_serial_config(s: *mut UnSerial, port: u32, baud: u32, cfg: u32);
-    pub fn un_serial_write(s: *mut UnSerial, mem: *mut u8, mem_size: usize, port: u32, buf: u32, len: i32) -> i32;
-    pub fn un_serial_read(s: *mut UnSerial, mem: *mut u8, mem_size: usize, port: u32, buf: u32, max: i32) -> i32;
-    pub fn un_serial_set_signals(s: *mut UnSerial, port: u32, signals: u32);
-    pub fn un_serial_status(s: *mut UnSerial, port: u32) -> u32;
 }

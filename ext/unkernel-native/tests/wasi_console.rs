@@ -1,9 +1,9 @@
-//! Task 4.1: standalone WASI (args, clocks, random, fd/prestat/path_open),
-//! console, and serial C module tests (design D8).
+//! Task 4.1: standalone WASI (args, clocks, random, fd/prestat/path_open)
+//! and console C module tests (design D8).
 
 use std::{
     ffi::{CStr, CString},
-    ptr,
+    ptr, thread,
 };
 use unkernel_native::ffi::*;
 
@@ -35,17 +35,12 @@ impl Drop for Wasi {
     }
 }
 
-struct Serial(*mut UnSerial);
-impl Serial {
-    fn new(nports: u32) -> Self {
-        let p = unsafe { un_serial_new(nports) };
-        assert!(!p.is_null());
-        Self(p)
-    }
-}
-impl Drop for Serial {
-    fn drop(&mut self) {
-        unsafe { un_serial_free(self.0) };
+#[derive(Clone, Copy)]
+struct WasiHandle(*mut UnWasi);
+unsafe impl Send for WasiHandle {}
+impl WasiHandle {
+    fn ptr(self) -> *mut UnWasi {
+        self.0
     }
 }
 
@@ -264,37 +259,73 @@ fn preopened_dir_and_file_io() {
     assert_eq!(unsafe { un_wasi_fd_close(w.0, fd) }, EBADF);
 }
 
+/// Two-thread stress test (PR #28 review): an app thread pushes single bytes
+/// while the kernel thread reads concurrently; at quiescence `poll_oneoff`'s
+/// observed `stdin_queued` count must equal `un_wasi_stdin_queued` (no stale
+/// publish / lost wakeup).
 #[test]
-fn serial_device_ports_and_tx_rx() {
-    // Disabled serial returns -19 (-ENODEV).
-    let disabled = Serial::new(0);
-    assert_eq!(unsafe { un_serial_init(disabled.0) }, -19);
+fn stdin_wait_sync_under_concurrent_push_and_read() {
+    const TOTAL: usize = 5000;
+    let wait = unsafe { un_wait_new() };
+    assert!(!wait.is_null());
+    let w = Wasi::new(None, wait);
 
-    let s = Serial::new(2);
-    assert_eq!(unsafe { un_serial_init(s.0) }, 2);
-    assert_eq!(unsafe { un_serial_open(s.0, 0) }, -19); // not attached yet
-
-    assert_eq!(unsafe { un_serial_host_attach(s.0, 0, 1) }, 0);
-    assert_eq!(unsafe { un_serial_open(s.0, 0) }, 0);
-    assert_eq!(unsafe { un_serial_status(s.0, 0) }, 16 | 32); // attached | tx_empty
+    let h = WasiHandle(w.0);
+    let producer = thread::spawn(move || {
+        for i in 0..TOTAL {
+            let b = (i & 0xff) as u8;
+            assert_eq!(unsafe { un_wasi_push_stdin(h.ptr(), &b, 1) }, 0);
+        }
+    });
 
     let mut mem = vec![0u8; 4096];
-    mem[0..5].copy_from_slice(b"AT\r\n!");
-    assert_eq!(unsafe { un_serial_write(s.0, mem.as_mut_ptr(), mem.len(), 0, 0, 5) }, 5);
-    assert_eq!(unsafe { un_serial_status(s.0, 0) }, 16); // tx not empty
-
-    let mut tx = [0u8; 16];
-    let n = unsafe { un_serial_host_take_tx(s.0, 0, tx.as_mut_ptr(), tx.len()) };
-    assert_eq!(&tx[..n], b"AT\r\n!");
-    assert_eq!(unsafe { un_serial_status(s.0, 0) }, 16 | 32); // tx empty again
-
-    assert_eq!(unsafe { un_serial_host_push_rx(s.0, 0, b"OK\r\n".as_ptr(), 4) }, 0);
-    assert_eq!(unsafe { un_serial_read(s.0, mem.as_mut_ptr(), mem.len(), 0, 64, 16) }, 4);
-    assert_eq!(&mem[64..68], b"OK\r\n");
-
-    unsafe {
-        un_serial_config(s.0, 0, 115200, 0);
-        un_serial_set_signals(s.0, 0, 3);
-        un_serial_close(s.0, 0);
+    write_iov(&mut mem, 0, 128, 1);
+    let mut read_total = 0usize;
+    // Read roughly half concurrently while the producer is pushing.
+    while read_total < TOTAL / 2 {
+        let rc = unsafe { un_wasi_fd_read(w.0, mem.as_mut_ptr(), mem.len(), 0, 0, 1, 32) };
+        if rc == ESUCCESS {
+            read_total += read_u32(&mem, 32) as usize;
+        } else {
+            assert_eq!(rc, EAGAIN);
+            thread::yield_now();
+        }
     }
+    producer.join().unwrap();
+
+    // At quiescence: check un_wait's stdin_queued via poll_oneoff FD_READ matches un_wasi_stdin_queued.
+    let expected_remaining = TOTAL - read_total;
+    assert_eq!(unsafe { un_wasi_stdin_queued(w.0) }, expected_remaining);
+
+    // Subscription 0: FD_READ on fd 0; Subscription 1: 0-ns clock so poll_oneoff never blocks.
+    mem[256..256 + 96].fill(0);
+    mem[256..264].copy_from_slice(&1u64.to_le_bytes());
+    mem[256 + 8] = 1; // EVENTTYPE_FD_READ
+    mem[256 + 16..256 + 20].copy_from_slice(&0u32.to_le_bytes()); // fd 0
+    mem[256 + 48..256 + 56].copy_from_slice(&2u64.to_le_bytes());
+    mem[256 + 48 + 8] = 0; // EVENTTYPE_CLOCK (monotonic, timeout 0)
+    mem[256 + 48 + 16..256 + 48 + 20].copy_from_slice(&1u32.to_le_bytes());
+
+    let rc = unsafe { un_poll_oneoff(wait, mem.as_mut_ptr(), mem.len(), 256, 512, 2, 1024) };
+    assert_eq!(rc, ESUCCESS);
+    let nevents = read_u32(&mem, 1024);
+    assert_eq!(nevents, 2, "expected FD_READ + clock events when {expected_remaining} bytes remain");
+    assert_eq!(read_u64(&mem, 512), 1); // userdata 1 (FD_READ)
+    assert_eq!(read_u64(&mem, 512 + 16), expected_remaining as u64);
+
+    // Drain the rest and confirm FD_READ is no longer ready (only the clock event fires).
+    write_iov(&mut mem, 0, 128, 64);
+    while read_total < TOTAL {
+        let rc = unsafe { un_wasi_fd_read(w.0, mem.as_mut_ptr(), mem.len(), 0, 0, 1, 32) };
+        assert_eq!(rc, ESUCCESS);
+        read_total += read_u32(&mem, 32) as usize;
+    }
+    assert_eq!(unsafe { un_wasi_stdin_queued(w.0) }, 0);
+    let rc2 = unsafe { un_poll_oneoff(wait, mem.as_mut_ptr(), mem.len(), 256, 512, 2, 1024) };
+    assert_eq!(rc2, ESUCCESS);
+    assert_eq!(read_u32(&mem, 1024), 1, "only clock event should fire when stdin is empty");
+    assert_eq!(read_u64(&mem, 512), 2); // userdata 2 (CLOCK)
+
+    drop(w);
+    unsafe { un_wait_free(wait) };
 }
