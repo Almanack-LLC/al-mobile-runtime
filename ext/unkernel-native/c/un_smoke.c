@@ -240,3 +240,19 @@ uintptr_t* un_smoke_limit_slot(UnSmoke* s) {
 uint32_t un_smoke_recurse_unguarded(UnSmoke* s, uint32_t x) {
     return m5_smokeExport7_recurse(&s->instance, x);
 }
+
+/* For the trap tests on fibers (task 3.4): a smoke call with no guarded
+ * root, and the kernel's stack-limit field and _start without one. */
+uint64_t un_smoke_op_unguarded(UnSmoke* s, int op, uint32_t a, uint32_t b) {
+    SmokeCall c = {s, op, a, b, 0};
+    smoke_dispatch(&c);
+    return c.result;
+}
+
+uintptr_t* un_kernel_limit_slot(UnKernel* k) {
+    return &k->instance.common.stackLimit;
+}
+
+void un_kernel_start_unguarded(UnKernel* k) {
+    m8_unkernelExport6_X5Fstart(&k->instance);
+}

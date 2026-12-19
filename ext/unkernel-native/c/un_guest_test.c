@@ -13,6 +13,10 @@
 
 typedef struct UnSmoke UnSmoke;
 uintptr_t* un_smoke_limit_slot(UnSmoke* s);
+uint64_t un_smoke_op_unguarded(UnSmoke* s, int op, uint32_t a, uint32_t b);
+typedef struct UnKernel UnKernel;
+uintptr_t* un_kernel_limit_slot(UnKernel* k);
+void un_kernel_start_unguarded(UnKernel* k);
 uint32_t un_smoke_recurse_unguarded(UnSmoke* s, uint32_t x);
 size_t un_platform_page_size(void);
 
@@ -38,6 +42,35 @@ static int BT_COMPLETE;
 /* An import in the shape every Rust-backed import has (design D2). */
 static __attribute__((noinline)) uint64_t import_via_rust(uint64_t x) {
     return un_rs_finish(un_rs_test_import(x));
+}
+
+/* Task 3.4: the fault scenario 16 raises, and the kernel for scenario 17. */
+enum { FAULT_SMOKE_MAX = 99, FAULT_RUST_END = 100, FAULT_RUST_PANIC = 101, FAULT_C_IMPORT = 102 };
+static int FAULT;
+static uint32_t FAULT_A, FAULT_B;
+static UnKernel* KERNEL;
+static uintptr_t* SLOT;
+
+void un_guest_test_set_fault(int fault, uint32_t a, uint32_t b) {
+    FAULT = fault;
+    FAULT_A = a;
+    FAULT_B = b;
+}
+
+void un_guest_test_set_kernel(UnKernel* k) {
+    KERNEL = k;
+}
+
+static void raise_fault(void) {
+    if (FAULT <= FAULT_SMOKE_MAX) {
+        un_smoke_op_unguarded(SMOKE, FAULT, FAULT_A, FAULT_B);
+    } else if (FAULT == FAULT_RUST_END) {
+        import_via_rust(1000 + FAULT_A); /* Rust asks C to end with reason FAULT_A */
+    } else if (FAULT == FAULT_RUST_PANIC) {
+        import_via_rust(13);
+    } else if (FAULT == FAULT_C_IMPORT) {
+        un_unexpected_import(NULL, "test_missing_import");
+    }
 }
 
 static void logv(uint64_t v) {
@@ -181,6 +214,17 @@ static void boot(void* ctx) {
         sw(1, 2, 1, 0);
         logv(0xBAD);
         return;
+    case 16: /* 3.4: two tasks parked (one deep), a third raises a fault */
+        sw(1, 2, 1, 0);
+        sw(1, 3, 1, 0);
+        logv(un_guest_live_fibers(G));
+        sw(1, 4, 1, 0);
+        logv(0xBAD);
+        return;
+    case 17: /* 3.4: the real kernel's _start on the boot fiber */
+        un_kernel_start_unguarded(KERNEL);
+        logv(0xBAD);
+        return;
     case 10: /* 10,000 round trips through wasm_switch_to */
         sw(1, 2, 1, 0);
         for (int i = 0; i < 10000; i++) {
@@ -268,6 +312,16 @@ static void ret_from_fork(void* ctx, uint64_t prev, uint64_t next) {
         sw(next, 1, 0, 0);
         logv(0xBAD);
         return;
+    case 16:
+        if (next == 2) {
+            sw(2, 1, 0, 0);
+        } else if (next == 3) {
+            deep_park(200, 3, 1);
+        } else {
+            raise_fault();
+        }
+        logv(0xBAD);
+        return;
     case 13:
         logv(import_via_rust(41)); /* Rust ran and returned: 42 */
         sw(2, 1, 0, 0);
@@ -302,7 +356,11 @@ int un_guest_test_run(int scen, UnSmoke* smoke, size_t stack_size, size_t headro
     BIG_MIN_SP = UINTPTR_MAX;
     BIG_LIMIT = 0;
     BIG_DEPTH = 0;
-    uintptr_t* slot = smoke ? un_smoke_limit_slot(smoke) : scen == 11 ? &BIG_INSTANCE.stackLimit : &DUMMY_LIMIT;
+    uintptr_t* slot = smoke ? un_smoke_limit_slot(smoke)
+                    : scen == 11 ? &BIG_INSTANCE.stackLimit
+                    : scen == 17 ? un_kernel_limit_slot(KERNEL)
+                                 : &DUMMY_LIMIT;
+    SLOT = slot;
     G = un_guest_new(stack_size, headroom, slot, ret_from_fork, NULL);
     if (G == NULL) return -1;
     int reason = un_guest_run(G, boot, NULL);
@@ -310,6 +368,7 @@ int un_guest_test_run(int scen, UnSmoke* smoke, size_t stack_size, size_t headro
     *message = un_guest_message(G);
     un_guest_free(G);
     G = NULL;
+    if (scen == 16 || scen == 17) logv(*SLOT); /* the limit is reset after the run */
     if (scen == 11) {
         /* depth reached, and how far above the guard page the lowest frame
          * stayed (the guard page is just below limit - headroom). */
