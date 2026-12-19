@@ -76,12 +76,16 @@ pub mod test_hooks {
     use super::*;
 
     /// Returns `x + 1`; panics for `x == 13`; asks for a trap-like end with
-    /// reason `x - 1000` for `x >= 1000`.
+    /// reason `x - 1000` for `1000 <= x < 2000`, and for proc_exit with code
+    /// `x - 2000` for `x >= 2000`.
     #[unsafe(no_mangle)]
     pub extern "C" fn un_rs_test_import(x: u64) -> RsStatus {
         call(|| {
             if x == 13 {
                 panic!("test import panicked on {x}");
+            }
+            if x >= 2000 {
+                return Err(End::Exit((x - 2000) as u32));
             }
             if x >= 1000 {
                 return Err(End::Reason((x - 1000) as i32));

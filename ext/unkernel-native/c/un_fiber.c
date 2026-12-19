@@ -97,7 +97,7 @@ size_t un_fiber_backtrace(const UnFiber* f, uintptr_t* out, size_t max) {
     size_t n = 0;
     out[n++] = (uintptr_t)frame->x30; /* back into un_fiber_switch's caller */
     uintptr_t fp = (uintptr_t)frame->x29;
-    while (n < max && fp >= lo && fp + 16 <= hi && (fp & 15) == 0) {
+    while (n < max && fp >= lo && fp + 16 <= hi && (fp & 7) == 0) {
         const uintptr_t* rec = (const uintptr_t*)fp; /* {caller fp, return address} */
         if (rec[1] == 0) break;
         out[n++] = rec[1];
