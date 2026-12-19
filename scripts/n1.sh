@@ -13,6 +13,7 @@ case "${1:-}" in
   fetch)
     "$ROOT/scripts/fetch-unkernel.sh"
     "$ROOT/scripts/fetch-w2c2.sh"
+    "$ROOT/scripts/fetch-distro.sh" # the block tests read the pinned image (task 4.2)
     ;;
   test)
     cargo test --release --manifest-path "$crate" -- --test-threads=1
