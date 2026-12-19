@@ -117,6 +117,10 @@ unsafe extern "C" {
         live: *mut usize,
         message: *mut *const c_char,
     ) -> c_int;
+
+    // Task 2.4 (c/un_guest_test.c).
+    pub fn un_guest_test_backtrace(out: *mut usize, max: usize, complete: *mut c_int) -> usize;
+    pub fn un_guest_test_guarded_import(x: u64, value: *mut u64) -> c_int;
 }
 
 // Bundled boot assets and override rules (c/un_boot_assets.{h,c}, task 4.6).

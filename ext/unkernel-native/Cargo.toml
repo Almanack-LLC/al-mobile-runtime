@@ -16,3 +16,7 @@ sha2 = "0.10"
 
 [dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+# Names the return addresses on a parked fiber (task 2.4's frame check).
+backtrace = "0.3.77"

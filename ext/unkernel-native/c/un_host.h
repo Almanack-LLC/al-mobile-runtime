@@ -18,7 +18,26 @@ enum {
     UN_UNEXPECTED_IMPORT = 101,
     UN_GUEST_FATAL = 102,               /* host-detected guest failure; see un_guest_message */
     UN_PROC_EXIT = 103,                 /* proc_exit; code from un_last_exit_code */
+    UN_HOST_PANIC = 104,                /* a Rust import panicked (design D2) */
 };
+
+/* The Rust boundary (design D2). Every import is a C function; when it
+ * needs Rust it calls an `extern "C"` Rust function named un_rs_*, which
+ * runs its body under catch_unwind and returns an UnRsStatus. The C
+ * function then passes the status to un_rs_finish, which returns the value
+ * or, after Rust has returned, performs the terminal transfer. Rust never
+ * traps, exits or switches stacks itself. */
+enum {
+    UN_RS_OK = 0,     /* value is the import's result */
+    UN_RS_END = 1,    /* end the guest with `reason`; for UN_PROC_EXIT, value is the exit code */
+    UN_RS_PANIC = 2,  /* the Rust body panicked: ends with UN_HOST_PANIC */
+};
+typedef struct UnRsStatus {
+    int32_t code;
+    int32_t reason;
+    uint64_t value;
+} UnRsStatus;
+uint64_t un_rs_finish(UnRsStatus status);
 
 /* The root context of the current guest run: a guarded call returns here
  * on a trap. G1 uses one stack; group 3 makes this the root fiber. */
