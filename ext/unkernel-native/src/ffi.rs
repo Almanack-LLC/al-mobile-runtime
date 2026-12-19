@@ -126,3 +126,35 @@ unsafe extern "C" {
     pub fn un_guest_test_set_fault(fault: c_int, a: u32, b: u32);
     pub fn un_guest_test_set_kernel(k: *mut UnKernel);
 }
+
+// Bundled boot assets and override rules (c/un_boot_assets.{h,c}, task 4.6).
+pub const UN_INITRD_BUNDLED: c_int = 0;
+pub const UN_INITRD_NONE: c_int = 1;
+pub const UN_INITRD_CUSTOM: c_int = 2;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct UnBootOverrides {
+    pub initrd_mode: c_int,
+    pub initrd_data: *const u8,
+    pub initrd_len: usize,
+    pub cmdline: *const c_char,
+    pub has_disks: c_int,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct UnBootConfig {
+    pub initrd_data: *const u8,
+    pub initrd_len: usize,
+    pub cmdline: *const c_char,
+    pub cmdline_len: usize,
+    pub using_bundled_initrd: c_int,
+    pub using_bundled_cmdline: c_int,
+}
+
+unsafe extern "C" {
+    pub fn un_bundled_initrd(len: *mut usize) -> *const u8;
+    pub fn un_bundled_cmdline(len: *mut usize) -> *const c_char;
+    pub fn un_boot_resolve(overrides: *const UnBootOverrides, out: *mut UnBootConfig);
+}

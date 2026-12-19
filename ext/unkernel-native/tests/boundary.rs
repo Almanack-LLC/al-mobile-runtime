@@ -95,4 +95,7 @@ fn a_rust_import_ends_the_guest_only_through_c() {
     assert_eq!(RunEnd::from_code(unsafe { un_guest_test_guarded_import(1101, &mut v) }), RunEnd::UnexpectedImport);
     // A Rust import may not claim UN_OK as an ending: reported as a host panic.
     assert_eq!(RunEnd::from_code(unsafe { un_guest_test_guarded_import(1000, &mut v) }), RunEnd::HostPanic);
+    // proc_exit asked for by Rust: C records the exit code and ends the guest.
+    assert_eq!(RunEnd::from_code(unsafe { un_guest_test_guarded_import(2007, &mut v) }), RunEnd::ProcExit);
+    assert_eq!(unsafe { un_last_exit_code() }, 7);
 }
