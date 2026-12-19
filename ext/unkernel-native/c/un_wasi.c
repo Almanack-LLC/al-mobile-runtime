@@ -100,6 +100,45 @@ static void write_u64_le(uint8_t* p, uint64_t v) {
     write_u32_le(p + 4, (uint32_t)(v >> 32));
 }
 
+typedef struct {
+    uint32_t ptr;
+    uint32_t len;
+} WasiIov;
+
+#define STACK_IOVS_CAP 16u
+
+/* Snapshots all `n` iovec descriptors and validates every target range before
+ * any copy occurs (matching core.mjs `iovecs()` and preventing partial
+ * consumption or overlapping-destination corruption). */
+static uint32_t snapshot_iovs(
+    const uint8_t* mem,
+    size_t mem_size,
+    uint32_t iovs_off,
+    uint32_t n,
+    WasiIov* stack_buf,
+    WasiIov** out
+) {
+    if (mem == NULL) return UN_WASI_EFAULT;
+    if (n > mem_size / 8 || !range_ok(mem_size, iovs_off, (size_t)n * 8)) {
+        return UN_WASI_EFAULT;
+    }
+    WasiIov* list = stack_buf;
+    if (n > STACK_IOVS_CAP) {
+        list = malloc((size_t)n * sizeof *list);
+        if (list == NULL) return UN_WASI_EINVAL;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        list[i].ptr = read_u32_le(mem + iovs_off + 8 * i);
+        list[i].len = read_u32_le(mem + iovs_off + 8 * i + 4);
+        if (!range_ok(mem_size, list[i].ptr, list[i].len)) {
+            if (list != stack_buf) free(list);
+            return UN_WASI_EFAULT;
+        }
+    }
+    *out = list;
+    return UN_WASI_ESUCCESS;
+}
+
 /* ---- WASI + console --------------------------------------------------- */
 
 typedef struct {
@@ -284,12 +323,12 @@ uint32_t un_wasi_clock_time_get(
 ) {
     (void)w;
     (void)precision;
+    if (id != UN_WASI_CLOCK_REALTIME && id > UN_WASI_CLOCK_THREAD_CPUTIME) return UN_WASI_EINVAL;
     if (mem == NULL || !range_ok(mem_size, time_ptr, 8)) return UN_WASI_EFAULT;
     if (id == UN_WASI_CLOCK_REALTIME) {
         write_u64_le(mem + time_ptr, un_realtime_ns());
         return UN_WASI_ESUCCESS;
     }
-    if (id > UN_WASI_CLOCK_THREAD_CPUTIME) return UN_WASI_EINVAL;
     /* Note: when network polling is wired (group 6), poll before reading
      * the monotonic clock, matching core.mjs clock_time_get. */
     write_u64_le(mem + time_ptr, un_monotonic_ns());
@@ -330,24 +369,25 @@ uint32_t un_wasi_fd_write(
     uint32_t n,
     uint32_t nwritten_ptr
 ) {
-    if (w == NULL || mem == NULL) return UN_WASI_EFAULT;
-    if (fd != 1 && fd != 2) return UN_WASI_EBADF;
-    if (n > mem_size / 8 || !range_ok(mem_size, iovs, (size_t)n * 8) || !range_ok(mem_size, nwritten_ptr, 4)) {
+    if (w == NULL || (fd != 1 && fd != 2)) return UN_WASI_EBADF;
+    WasiIov stack_iovs[STACK_IOVS_CAP];
+    WasiIov* list = NULL;
+    uint32_t rc = snapshot_iovs(mem, mem_size, iovs, n, stack_iovs, &list);
+    if (rc != UN_WASI_ESUCCESS) return rc;
+    if (!range_ok(mem_size, nwritten_ptr, 4)) {
+        if (list != stack_iovs) free(list);
         return UN_WASI_EFAULT;
     }
     uint32_t total = 0;
     pthread_mutex_lock(&w->mu);
     for (uint32_t i = 0; i < n; i++) {
-        uint32_t p = read_u32_le(mem + iovs + 8 * i);
-        uint32_t len = read_u32_le(mem + iovs + 8 * i + 4);
-        if (!range_ok(mem_size, p, len)) {
-            pthread_mutex_unlock(&w->mu);
-            return UN_WASI_EFAULT;
-        }
+        uint32_t p = list[i].ptr;
+        uint32_t len = list[i].len;
         if (len == 0) continue;
         if (fd == 1) {
             if (bq_push(&w->console_out, mem + p, len) != 0) {
                 pthread_mutex_unlock(&w->mu);
+                if (list != stack_iovs) free(list);
                 return UN_WASI_EINVAL;
             }
         } else {
@@ -356,6 +396,7 @@ uint32_t un_wasi_fd_write(
         total += len;
     }
     pthread_mutex_unlock(&w->mu);
+    if (list != stack_iovs) free(list);
     write_u32_le(mem + nwritten_ptr, total);
     return UN_WASI_ESUCCESS;
 }
@@ -369,53 +410,64 @@ uint32_t un_wasi_fd_read(
     uint32_t n,
     uint32_t nread_ptr
 ) {
-    if (w == NULL || mem == NULL) return UN_WASI_EFAULT;
-    if (n > mem_size / 8 || !range_ok(mem_size, iovs, (size_t)n * 8) || !range_ok(mem_size, nread_ptr, 4)) {
-        return UN_WASI_EFAULT;
-    }
-    if (fd == 0) {
-        uint32_t total = 0;
+    if (w == NULL) return UN_WASI_EBADF;
+    int is_stdin = (fd == 0);
+    int is_file = (fd >= 4 && fd < MAX_OPEN_FDS && w->open_fds[fd].in_use);
+    if (!is_stdin && !is_file) return UN_WASI_EBADF;
+
+    WasiIov stack_iovs[STACK_IOVS_CAP];
+    WasiIov* list = NULL;
+    uint32_t rc = snapshot_iovs(mem, mem_size, iovs, n, stack_iovs, &list);
+    if (rc != UN_WASI_ESUCCESS) return rc;
+
+    if (is_stdin) {
         pthread_mutex_lock(&w->mu);
+        if (w->stdin_q.len == 0 && n > 0) {
+            pthread_mutex_unlock(&w->mu);
+            if (list != stack_iovs) free(list);
+            return UN_WASI_EAGAIN;
+        }
+        if (!range_ok(mem_size, nread_ptr, 4)) {
+            pthread_mutex_unlock(&w->mu);
+            if (list != stack_iovs) free(list);
+            return UN_WASI_EFAULT;
+        }
+        uint32_t total = 0;
         for (uint32_t i = 0; i < n; i++) {
-            uint32_t p = read_u32_le(mem + iovs + 8 * i);
-            uint32_t len = read_u32_le(mem + iovs + 8 * i + 4);
-            if (!range_ok(mem_size, p, len)) {
-                pthread_mutex_unlock(&w->mu);
-                return UN_WASI_EFAULT;
-            }
-            size_t got = bq_pop(&w->stdin_q, mem + p, len);
+            size_t got = bq_pop(&w->stdin_q, mem + list[i].ptr, list[i].len);
             total += (uint32_t)got;
-            if (got < len) break;
+            if (got < list[i].len) break;
         }
         /* Publish while holding w->mu (lock order: w->mu -> wait->mu). */
         if (w->wait != NULL) {
             un_wait_set_stdin_queued(w->wait, w->stdin_q.len);
         }
         pthread_mutex_unlock(&w->mu);
+        if (list != stack_iovs) free(list);
         if (total == 0 && n > 0) return UN_WASI_EAGAIN;
         write_u32_le(mem + nread_ptr, total);
         return UN_WASI_ESUCCESS;
     }
-    if (fd >= 4 && fd < MAX_OPEN_FDS && w->open_fds[fd].in_use) {
-        OpenFile* f = &w->open_fds[fd];
-        uint32_t total = 0;
-        for (uint32_t i = 0; i < n; i++) {
-            uint32_t p = read_u32_le(mem + iovs + 8 * i);
-            uint32_t len = read_u32_le(mem + iovs + 8 * i + 4);
-            if (!range_ok(mem_size, p, len)) return UN_WASI_EFAULT;
-            size_t rem = f->len - f->pos;
-            size_t take = len < rem ? len : rem;
-            if (take > 0) {
-                memcpy(mem + p, f->data + f->pos, take);
-                f->pos += take;
-                total += (uint32_t)take;
-            }
-            if (take < len) break;
-        }
-        write_u32_le(mem + nread_ptr, total);
-        return UN_WASI_ESUCCESS;
+
+    if (!range_ok(mem_size, nread_ptr, 4)) {
+        if (list != stack_iovs) free(list);
+        return UN_WASI_EFAULT;
     }
-    return UN_WASI_EBADF;
+    OpenFile* f = &w->open_fds[fd];
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        size_t rem = f->len - f->pos;
+        size_t take = list[i].len < rem ? list[i].len : rem;
+        if (take > 0) {
+            memcpy(mem + list[i].ptr, f->data + f->pos, take);
+            f->pos += take;
+            total += (uint32_t)take;
+        }
+        if (take < list[i].len) break;
+    }
+    if (list != stack_iovs) free(list);
+    write_u32_le(mem + nread_ptr, total);
+    return UN_WASI_ESUCCESS;
 }
 
 uint32_t un_wasi_fd_close(UnWasi* w, uint32_t fd) {
@@ -427,7 +479,7 @@ uint32_t un_wasi_fd_close(UnWasi* w, uint32_t fd) {
 }
 
 uint32_t un_wasi_fd_filestat_get(UnWasi* w, uint8_t* mem, size_t mem_size, uint32_t fd, uint32_t buf_ptr) {
-    if (w == NULL || mem == NULL || !range_ok(mem_size, buf_ptr, 64)) return UN_WASI_EFAULT;
+    if (w == NULL) return UN_WASI_EBADF;
     uint8_t filetype = 0;
     uint64_t size = 0;
     if (fd <= 2) {
@@ -440,6 +492,7 @@ uint32_t un_wasi_fd_filestat_get(UnWasi* w, uint8_t* mem, size_t mem_size, uint3
     } else {
         return UN_WASI_EBADF;
     }
+    if (mem == NULL || !range_ok(mem_size, buf_ptr, 64)) return UN_WASI_EFAULT;
     uint8_t* dst = mem + buf_ptr;
     memset(dst, 0, 64);
     dst[16] = filetype;
@@ -449,8 +502,8 @@ uint32_t un_wasi_fd_filestat_get(UnWasi* w, uint8_t* mem, size_t mem_size, uint3
 }
 
 uint32_t un_wasi_fd_prestat_get(UnWasi* w, uint8_t* mem, size_t mem_size, uint32_t fd, uint32_t buf_ptr) {
-    if (w == NULL || mem == NULL || !range_ok(mem_size, buf_ptr, 8)) return UN_WASI_EFAULT;
-    if (fd != 3) return UN_WASI_EBADF;
+    if (w == NULL || fd != 3) return UN_WASI_EBADF;
+    if (mem == NULL || !range_ok(mem_size, buf_ptr, 8)) return UN_WASI_EFAULT;
     write_u32_le(mem + buf_ptr, 0);     /* __WASI_PREOPENTYPE_DIR */
     write_u32_le(mem + buf_ptr + 4, 1); /* strlen("/") */
     return UN_WASI_ESUCCESS;
@@ -464,8 +517,8 @@ uint32_t un_wasi_fd_prestat_dir_name(
     uint32_t path_ptr,
     uint32_t len
 ) {
-    if (w == NULL || mem == NULL || !range_ok(mem_size, path_ptr, len)) return UN_WASI_EFAULT;
-    if (fd != 3) return UN_WASI_EBADF;
+    if (w == NULL || fd != 3) return UN_WASI_EBADF;
+    if (mem == NULL || !range_ok(mem_size, path_ptr, len)) return UN_WASI_EFAULT;
     if (len > 0) mem[path_ptr] = '/';
     return UN_WASI_ESUCCESS;
 }
@@ -488,15 +541,13 @@ uint32_t un_wasi_path_open(
     (void)rights_base;
     (void)rights_inheriting;
     (void)fdflags;
-    if (w == NULL || mem == NULL) return UN_WASI_EFAULT;
-    if (!range_ok(mem_size, path_ptr, path_len) || !range_ok(mem_size, opened_ptr, 4)) {
-        return UN_WASI_EFAULT;
-    }
+    if (w == NULL) return UN_WASI_EBADF;
     if (dirfd <= 2 || (dirfd >= 4 && dirfd < MAX_OPEN_FDS && w->open_fds[dirfd].in_use)) {
         return UN_WASI_ENOTDIR;
     }
     if (dirfd != 3) return UN_WASI_EBADF;
     if (oflags & (UN_WASI_OFLAGS_CREAT | UN_WASI_OFLAGS_TRUNC)) return UN_WASI_EROFS;
+    if (mem == NULL || !range_ok(mem_size, path_ptr, path_len)) return UN_WASI_EFAULT;
 
     /* Strip leading "./" and "/" segments (matches core.mjs replace(/^(\.?\/)+/, "")). */
     const uint8_t* p = mem + path_ptr;
@@ -523,6 +574,7 @@ uint32_t un_wasi_path_open(
     }
     if (found == NULL) return UN_WASI_ENOENT;
     if (oflags & UN_WASI_OFLAGS_DIRECTORY) return UN_WASI_ENOTDIR;
+    if (!range_ok(mem_size, opened_ptr, 4)) return UN_WASI_EFAULT;
 
     for (uint32_t fd = 4; fd < MAX_OPEN_FDS; fd++) {
         if (!w->open_fds[fd].in_use) {

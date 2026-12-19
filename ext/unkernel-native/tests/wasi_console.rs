@@ -329,3 +329,68 @@ fn stdin_wait_sync_under_concurrent_push_and_read() {
     drop(w);
     unsafe { un_wait_free(wait) };
 }
+
+/// Codex PR #28 review (1), (2), (3):
+/// - multi-iovec stdin read with valid-then-invalid iovec consumes 0 bytes and
+///   keeps poll_oneoff's queued count intact;
+/// - iovec descriptors are snapshotted before copying (overlapping dest);
+/// - EBADF / ENOTDIR / EROFS / EINVAL(clock id) precede EFAULT on pointers.
+#[test]
+fn iovec_validation_snapshot_and_errno_order() {
+    let wait = unsafe { un_wait_new() };
+    assert!(!wait.is_null());
+    let w = Wasi::new(None, wait);
+    let mut mem = vec![0u8; 4096];
+
+    // (1) Valid-then-invalid multi-iovec stdin read must return EFAULT without
+    // consuming any bytes or desynchronizing poll_oneoff.
+    assert_eq!(unsafe { un_wasi_push_stdin(w.0, b"123456".as_ptr(), 6) }, 0);
+    write_iov(&mut mem, 0, 128, 3);      // valid
+    write_iov(&mut mem, 8, 4090, 16);    // out of bounds!
+    assert_eq!(unsafe { un_wasi_fd_read(w.0, mem.as_mut_ptr(), mem.len(), 0, 0, 2, 32) }, EFAULT);
+    assert_eq!(unsafe { un_wasi_stdin_queued(w.0) }, 6);
+
+    // poll_oneoff FD_READ must still see all 6 bytes.
+    mem[256..256 + 48].fill(0);
+    mem[256..264].copy_from_slice(&9u64.to_le_bytes());
+    mem[256 + 8] = 1; // EVENTTYPE_FD_READ, fd 0
+    assert_eq!(unsafe { un_poll_oneoff(wait, mem.as_mut_ptr(), mem.len(), 256, 512, 1, 1024) }, ESUCCESS);
+    assert_eq!(read_u32(&mem, 1024), 1);
+    assert_eq!(read_u64(&mem, 512 + 16), 6);
+
+    // (2) Overlapping destination: iov[0] overwrites iov[1]'s descriptor bytes
+    // in guest memory, but iov[1] must still write to its snapshotted address.
+    write_iov(&mut mem, 0, 8, 4);    // writes 4 bytes right onto iov[1] at offset 8!
+    write_iov(&mut mem, 8, 200, 2);  // snapshotted before iov[0] overwrites offset 8
+    assert_eq!(unsafe { un_wasi_fd_read(w.0, mem.as_mut_ptr(), mem.len(), 0, 0, 2, 32) }, ESUCCESS);
+    assert_eq!(read_u32(&mem, 32), 6);
+    assert_eq!(&mem[8..12], b"1234");
+    assert_eq!(&mem[200..202], b"56");
+
+    // (3) Errno order: invalid fd / dirfd / flags / clock id return their
+    // semantic errno even when output/input pointers are out of bounds.
+    let bad_ptr = 4096u32;
+    assert_eq!(unsafe { un_wasi_clock_time_get(w.0, mem.as_mut_ptr(), mem.len(), 4, 0, bad_ptr) }, EINVAL);
+    assert_eq!(unsafe { un_wasi_fd_write(w.0, mem.as_mut_ptr(), mem.len(), 0, bad_ptr, 1, bad_ptr) }, EBADF);
+    assert_eq!(unsafe { un_wasi_fd_read(w.0, mem.as_mut_ptr(), mem.len(), 99, bad_ptr, 1, bad_ptr) }, EBADF);
+    assert_eq!(unsafe { un_wasi_fd_filestat_get(w.0, mem.as_mut_ptr(), mem.len(), 99, bad_ptr) }, EBADF);
+    assert_eq!(unsafe { un_wasi_fd_prestat_get(w.0, mem.as_mut_ptr(), mem.len(), 0, bad_ptr) }, EBADF);
+    assert_eq!(unsafe { un_wasi_fd_prestat_dir_name(w.0, mem.as_mut_ptr(), mem.len(), 0, bad_ptr, 4) }, EBADF);
+    assert_eq!(
+        unsafe { un_wasi_path_open(w.0, mem.as_mut_ptr(), mem.len(), 0, 0, bad_ptr, 4, 0, 0, 0, 0, bad_ptr) },
+        ENOTDIR
+    );
+    assert_eq!(
+        unsafe { un_wasi_path_open(w.0, mem.as_mut_ptr(), mem.len(), 99, 0, bad_ptr, 4, 0, 0, 0, 0, bad_ptr) },
+        EBADF
+    );
+    assert_eq!(
+        unsafe {
+            un_wasi_path_open(w.0, mem.as_mut_ptr(), mem.len(), 3, 0, bad_ptr, 4, OFLAGS_CREAT, 0, 0, 0, bad_ptr)
+        },
+        EROFS
+    );
+
+    drop(w);
+    unsafe { un_wait_free(wait) };
+}
