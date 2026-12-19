@@ -30,7 +30,8 @@ typedef struct {
     const uint8_t* initrd_data; /* used only when initrd_mode == UN_INITRD_CUSTOM */
     size_t initrd_len;
     const char* cmdline;        /* NULL = not specified (JS: undefined); non-NULL wins */
-    int has_disks;              /* non-zero if caller attached any block disk */
+    int has_disks;              /* non-zero if any block disk (including the distro disk) is attached;
+                                 * cmdline suffixes (swapArgs, kw.aslr=1) are appended by the app API (task 4.5) */
 } UnBootOverrides;
 
 typedef struct {
