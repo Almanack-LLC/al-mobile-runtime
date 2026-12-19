@@ -118,6 +118,9 @@ fn main() {
 
     let mut host = cc::Build::new();
     common(&mut host);
+    // The frame-walk check (un_fiber_backtrace, task 2.4) follows the
+    // frame-pointer chain; both aarch64 ABIs keep it, but say so.
+    host.flag("-fno-omit-frame-pointer");
     host.warnings(true)
         .file(manifest.join("c/un_host.c"))
         .file(manifest.join("c/un_platform.c"))

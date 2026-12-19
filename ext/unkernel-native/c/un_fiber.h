@@ -37,9 +37,13 @@ size_t un_fiber_stack_size(const UnFiber* f);
 void** un_fiber_sp_slot(UnFiber* f);
 
 /* The return addresses on a parked fiber's stack, innermost first, by its
- * frame-pointer chain (both aarch64 ABIs keep frame pointers). Returns how
- * many were found, at most `max`. 0 for a thread fiber. Used by tests to
- * check that no Rust frame sits on a parked fiber (design D2). */
-size_t un_fiber_backtrace(const UnFiber* f, uintptr_t* out, size_t max);
+ * frame-pointer chain (both aarch64 ABIs keep frame pointers; the host C is
+ * built with -fno-omit-frame-pointer). Returns how many were found, at most
+ * `max`. `*complete` is 1 only if the walk reached the fiber's base (the
+ * zero frame pointer un_fiber_new starts with) through records that all lie
+ * inside the stack; 0 if it stopped early, ran out of room, or found a bad
+ * record. 0 frames for a thread fiber. Used by tests to check that no Rust
+ * frame sits on a parked fiber (design D2). */
+size_t un_fiber_backtrace(const UnFiber* f, uintptr_t* out, size_t max, int* complete);
 
 #endif

@@ -33,6 +33,7 @@ uint64_t un_rs_test_park_from_rust(uint64_t prev, uint64_t next);
 enum { BT_MAX = 64 };
 static uintptr_t BT[BT_MAX];
 static size_t NBT;
+static int BT_COMPLETE;
 
 /* An import in the shape every Rust-backed import has (design D2). */
 static __attribute__((noinline)) uint64_t import_via_rust(uint64_t x) {
@@ -47,8 +48,9 @@ static uint64_t sw(uint64_t prev, uint64_t next, int is_new, int prev_dead) {
     return un_wasm_switch_to(G, prev, next, (uint32_t)is_new, (uint32_t)prev_dead);
 }
 
-/* Called from Rust by the negative control. */
+/* Called from Rust by the negative control, only while scenario 14 runs. */
 uint64_t un_guest_test_switch(uint64_t prev, uint64_t next) {
+    if (G == NULL || SCEN != 14) abort();
     return sw(prev, next, 0, 0);
 }
 
@@ -162,10 +164,18 @@ static void boot(void* ctx) {
         return;
     }
     case 13: /* 2.4: after a Rust import returned, task 2 parks: walk its frames */
+        sw(1, 2, 1, 0);
+        NBT = un_guest_task_backtrace(G, 2, BT, BT_MAX, &BT_COMPLETE);
+        logv(NBT > 0);
+        return;
     case 14: /* 2.4 negative control: task 2 parks from inside Rust */
         sw(1, 2, 1, 0);
-        NBT = un_guest_task_backtrace(G, 2, BT, BT_MAX);
+        NBT = un_guest_task_backtrace(G, 2, BT, BT_MAX, &BT_COMPLETE);
         logv(NBT > 0);
+        /* Resume task 2 so its Rust frames return before its fiber is
+         * freed; it then dies from C and its fiber is freed later. */
+        logv(sw(1, 2, 0, 0));
+        logv(un_guest_live_fibers(G));
         return;
     case 15: /* 2.4: a Rust import panics on a task fiber */
         sw(1, 2, 1, 0);
@@ -264,7 +274,8 @@ static void ret_from_fork(void* ctx, uint64_t prev, uint64_t next) {
         logv(0xBAD);
         return;
     case 14:
-        un_rs_test_park_from_rust(2, 1);
+        logv(0x1400 | un_rs_test_park_from_rust(2, 1)); /* Rust returned: prev = 1 */
+        sw(2, 1, 0, 1); /* task 2 dies, from C */
         logv(0xBAD);
         return;
     case 15:
@@ -283,6 +294,7 @@ int un_guest_test_run(int scen, UnSmoke* smoke, size_t stack_size, size_t headro
     SCEN = scen;
     NLOG = 0;
     NBT = 0;
+    BT_COMPLETE = 0;
     SAVED_ADDR = 0;
     FORKS = 0;
     REUSED = 0;
@@ -309,8 +321,10 @@ int un_guest_test_run(int scen, UnSmoke* smoke, size_t stack_size, size_t headro
     return reason;
 }
 
-/* The frames captured by scenarios 13 and 14. */
-size_t un_guest_test_backtrace(uintptr_t* out, size_t max) {
+/* The frames captured by scenarios 13 and 14; `*complete` as in
+ * un_fiber_backtrace. */
+size_t un_guest_test_backtrace(uintptr_t* out, size_t max, int* complete) {
+    *complete = BT_COMPLETE && NBT <= max;
     size_t n = NBT < max ? NBT : max;
     for (size_t i = 0; i < n; i++) out[i] = BT[i];
     return n;
