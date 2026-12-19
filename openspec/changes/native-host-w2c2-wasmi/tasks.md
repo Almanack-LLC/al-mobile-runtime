@@ -65,7 +65,7 @@ A failed gate stops the change. Record what failed in
 - [ ] 4.3 Port the vsock guest agent (`spawn`, `exec`, pty, resize, exit status). Verify: `/bin/sh -l` in an 80x24 pty, resized to 100x30, prints `30 100` for `stty size`.
 - [ ] 4.4 Make fb, usb, input, camera, bt, sound and shm report absent. Verify: the guest boots and no `/dev/fb*` exists.
 - [ ] 4.5 Expose the C-ABI app API (design D9) and build the `unkernel-native` macOS CLI on it. Verify: `unkernel-native run -- uname -a` prints `aarch64`, and a line written to an idle shell echoes without waiting for a timer.
-- [ ] 4.6 Extract `unkernel.initrd` and `unkernel.cmdline` from the hash-verified kernel in `build.rs` and embed them; implement the JS host's override rules (design D1, "Boot assets"). Verify: the embedded bytes match `WebAssembly.Module.customSections` on the same file; a boot with no override uses them; a caller's initrd or command line replaces them as in the JS host.
+- [x] 4.6 Extract `unkernel.initrd` and `unkernel.cmdline` from the hash-verified kernel in `build.rs` and embed them; implement the JS host's override rules (design D1, "Boot assets"). Verify: the embedded bytes match `WebAssembly.Module.customSections` on the same file; a boot with no override uses them; a caller's initrd or command line replaces them as in the JS host.
 
 ## 5. G2: desktop boot and differential tests
 
