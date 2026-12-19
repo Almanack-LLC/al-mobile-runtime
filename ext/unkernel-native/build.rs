@@ -13,6 +13,10 @@ mod smoke_module {
     include!("fixtures/smoke_module.rs");
 }
 
+mod wasm_sections {
+    include!("fixtures/wasm_sections.rs");
+}
+
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let root = manifest.join("../..").canonicalize().unwrap();
@@ -21,6 +25,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=fixtures/smoke_module.rs");
+    println!("cargo:rerun-if-changed=fixtures/wasm_sections.rs");
     println!("cargo:rerun-if-changed=c");
     println!("cargo:rerun-if-changed=patches");
     println!("cargo:rerun-if-changed=audit");
@@ -239,55 +244,15 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Reads an unsigned LEB128 integer (up to u32) from `bytes` starting at `*pos`.
-fn read_uleb32(bytes: &[u8], pos: &mut usize) -> u32 {
-    let mut val = 0u32;
-    let mut shift = 0u32;
-    loop {
-        assert!(*pos < bytes.len(), "truncated wasm ULEB128");
-        let b = bytes[*pos];
-        *pos += 1;
-        assert!(shift < 35, "wasm ULEB128 overflow");
-        val |= ((b & 0x7f) as u32) << shift;
-        if b & 0x80 == 0 {
-            return val;
-        }
-        shift += 7;
-    }
-}
-
-/// Returns the first custom section with `want_name`, matching
-/// `WebAssembly.Module.customSections(module, want_name)[0]`.
-fn find_custom_section<'a>(wasm: &'a [u8], want_name: &str) -> Option<&'a [u8]> {
-    assert!(wasm.len() >= 8 && &wasm[..8] == b"\0asm\x01\x00\x00\x00", "invalid wasm header");
-    let mut pos = 8;
-    while pos < wasm.len() {
-        let id = wasm[pos];
-        pos += 1;
-        let len = read_uleb32(wasm, &mut pos) as usize;
-        assert!(pos + len <= wasm.len(), "truncated wasm section");
-        let end = pos + len;
-        if id == 0 {
-            let mut inner = pos;
-            let name_len = read_uleb32(wasm, &mut inner) as usize;
-            assert!(inner + name_len <= end, "truncated custom section name");
-            let name = std::str::from_utf8(&wasm[inner..inner + name_len]).expect("utf-8 section name");
-            if name == want_name {
-                return Some(&wasm[inner + name_len..end]);
-            }
-        }
-        pos = end;
-    }
-    None
-}
-
 /// Emits read-only C definitions for `unkernel.initrd` and `unkernel.cmdline`.
 fn write_boot_assets_c(wasm: &[u8], dst: &Path) {
     use std::io::{BufWriter, Write};
 
-    let initrd = find_custom_section(wasm, "unkernel.initrd")
+    let initrd = wasm_sections::find_custom_section(wasm, "unkernel.initrd")
+        .expect("invalid wasm while scanning for 'unkernel.initrd'")
         .expect("pinned unkernel.wasm missing custom section 'unkernel.initrd'");
-    let cmdline = find_custom_section(wasm, "unkernel.cmdline")
+    let cmdline = wasm_sections::find_custom_section(wasm, "unkernel.cmdline")
+        .expect("invalid wasm while scanning for 'unkernel.cmdline'")
         .expect("pinned unkernel.wasm missing custom section 'unkernel.cmdline'");
     assert!(!initrd.is_empty(), "unkernel.initrd custom section is empty");
     assert!(!cmdline.is_empty(), "unkernel.cmdline custom section is empty");
