@@ -12,6 +12,7 @@
 //! walk can tell such frames apart from C frames even without mangling.
 
 use std::cell::RefCell;
+use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[cfg(panic = "abort")]
@@ -60,8 +61,18 @@ pub fn call<F: FnOnce() -> Result<u64, End>>(body: F) -> RsStatus {
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "non-string panic payload".to_string());
             LAST_PANIC.with(|p| *p.borrow_mut() = Some(msg));
+            drop_payload(payload);
             RsStatus { code: RS_PANIC, reason: 0, value: 0 }
         }
+    }
+}
+
+/// Drops a caught panic payload without letting a panic in its destructor
+/// unwind out of the boundary (it would abort at the `extern "C"` edge). A
+/// payload whose destructor panics is leaked, and so is that panic's own.
+fn drop_payload(payload: Box<dyn Any + Send>) {
+    if let Err(second) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+        std::mem::forget(second);
     }
 }
 
@@ -71,18 +82,31 @@ pub fn last_panic_message() -> Option<String> {
 }
 
 /// Test imports for the boundary tests (`c/un_guest_test.c`, task 2.4).
-#[doc(hidden)]
-pub mod test_hooks {
+/// Private: only the C test kernel calls them, by symbol; no Rust caller
+/// can reach them.
+mod test_hooks {
     use super::*;
 
-    /// Returns `x + 1`; panics for `x == 13`; asks for a trap-like end with
-    /// reason `x - 1000` for `1000 <= x < 2000`, and for proc_exit with code
+    /// A panic payload whose destructor panics too.
+    struct PanicsOnDrop;
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            panic!("panic payload's destructor panicked");
+        }
+    }
+
+    /// Returns `x + 1`; panics for `x == 13`, and with a payload whose
+    /// destructor panics for `x == 14`; asks for a trap-like end with reason
+    /// `x - 1000` for `1000 <= x < 2000`, and for proc_exit with code
     /// `x - 2000` for `x >= 2000`.
     #[unsafe(no_mangle)]
-    pub extern "C" fn un_rs_test_import(x: u64) -> RsStatus {
+    extern "C" fn un_rs_test_import(x: u64) -> RsStatus {
         call(|| {
             if x == 13 {
                 panic!("test import panicked on {x}");
+            }
+            if x == 14 {
+                std::panic::panic_any(PanicsOnDrop);
             }
             if x >= 2000 {
                 return Err(End::Exit((x - 2000) as u32));
@@ -100,9 +124,14 @@ pub mod test_hooks {
 
     /// Negative control only: breaks the boundary rule by switching fibers
     /// with a Rust frame on the stack, so the frame-walk test can show it
-    /// detects one.
+    /// detects one. The test resumes the fiber so these frames return
+    /// before it is freed.
+    ///
+    /// # Safety
+    /// Only from task 2 of the test kernel's scenario 14 (the C side aborts
+    /// otherwise).
     #[unsafe(no_mangle)]
-    pub extern "C" fn un_rs_test_park_from_rust(prev: u64, next: u64) -> u64 {
+    unsafe extern "C" fn un_rs_test_park_from_rust(prev: u64, next: u64) -> u64 {
         park_inner(prev, next)
     }
 

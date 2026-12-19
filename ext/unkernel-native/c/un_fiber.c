@@ -90,21 +90,35 @@ void** un_fiber_sp_slot(UnFiber* f) {
     return &f->sp;
 }
 
-size_t un_fiber_backtrace(const UnFiber* f, uintptr_t* out, size_t max) {
+/* [p, p + size) lies inside [lo, hi), with no wrap-around. */
+static int inside(uintptr_t p, size_t size, uintptr_t lo, uintptr_t hi) {
+    return p >= lo && p <= hi && hi - p >= size;
+}
+
+size_t un_fiber_backtrace(const UnFiber* f, uintptr_t* out, size_t max, int* complete) {
+    *complete = 0;
     if (f->map == NULL || f->sp == NULL || max == 0) return 0;
     uintptr_t lo = un_fiber_stack_lo(f), hi = lo + un_fiber_stack_size(f);
+    uintptr_t sp = (uintptr_t)f->sp;
+    /* The saved swap frame: 16-byte aligned (sp) and wholly on the stack. */
+    if ((sp & 15) != 0 || !inside(sp, sizeof(UnSwapFrame), lo, hi)) return 0;
     const UnSwapFrame* frame = f->sp;
     size_t n = 0;
     out[n++] = (uintptr_t)frame->x30; /* back into un_fiber_switch's caller */
     uintptr_t fp = (uintptr_t)frame->x29;
-    while (n < max && fp >= lo && fp + 16 <= hi && (fp & 7) == 0) {
+    for (;;) {
+        if (fp == 0) {
+            *complete = 1; /* the fiber's base */
+            return n;
+        }
+        /* AAPCS64 only guarantees 8-byte alignment for x29 on Linux/Android. */
+        if ((fp & 7) != 0 || !inside(fp, 16, lo, hi)) return n;
         const uintptr_t* rec = (const uintptr_t*)fp; /* {caller fp, return address} */
-        if (rec[1] == 0) break;
+        if (rec[1] == 0 || n == max) return n;
         out[n++] = rec[1];
-        if (rec[0] <= fp) break; /* callers sit higher; 0 ends the chain */
+        if (rec[0] != 0 && rec[0] <= fp) return n; /* callers sit higher */
         fp = rec[0];
     }
-    return n;
 }
 
 /* Called by un_fiber_boot if a fiber's entry function returns. */

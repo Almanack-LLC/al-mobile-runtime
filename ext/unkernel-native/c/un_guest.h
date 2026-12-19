@@ -58,7 +58,7 @@ size_t un_guest_map_capacity(const UnGuest* g);
 size_t un_guest_map_used(const UnGuest* g); /* live entries + tombstones */
 
 /* For tests: the return addresses on parked task `id`'s fiber
- * (un_fiber_backtrace); 0 if it is not parked. */
-size_t un_guest_task_backtrace(UnGuest* g, uint64_t id, uintptr_t* out, size_t max);
+ * (un_fiber_backtrace, with its `*complete`); 0 if it is not parked. */
+size_t un_guest_task_backtrace(UnGuest* g, uint64_t id, uintptr_t* out, size_t max, int* complete);
 
 #endif

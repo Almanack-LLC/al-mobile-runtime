@@ -337,7 +337,8 @@ size_t un_guest_map_used(const UnGuest* g) {
     return g->used;
 }
 
-size_t un_guest_task_backtrace(UnGuest* g, uint64_t id, uintptr_t* out, size_t max) {
+size_t un_guest_task_backtrace(UnGuest* g, uint64_t id, uintptr_t* out, size_t max, int* complete) {
     UnTask** s = map_find(g, id);
-    return s == NULL ? 0 : un_fiber_backtrace((*s)->fiber, out, max);
+    *complete = 0;
+    return s == NULL ? 0 : un_fiber_backtrace((*s)->fiber, out, max, complete);
 }
