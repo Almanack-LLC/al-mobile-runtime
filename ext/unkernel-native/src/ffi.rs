@@ -231,3 +231,47 @@ unsafe extern "C" {
         opened_ptr: u32,
     ) -> u32;
 }
+
+// Standalone serial device module (c/un_serial.{h,c}, task 4.1 follow-up).
+#[repr(C)]
+pub struct UnSerial {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct UnSerialMsg {
+    pub op: c_int,
+    pub port: u32,
+    pub generation: u32,
+    pub baud: u32,
+    pub cfg: u32,
+    pub signals: u32,
+    pub ports: u32,
+    pub data: *const u8,
+    pub len: usize,
+}
+
+unsafe extern "C" {
+    pub fn un_serial_new(
+        nports: u32,
+        raise_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+        raise_ctx: *mut c_void,
+        send_fn: Option<unsafe extern "C" fn(*mut c_void, *const UnSerialMsg)>,
+        send_ctx: *mut c_void,
+    ) -> *mut UnSerial;
+    pub fn un_serial_free(s: *mut UnSerial);
+    pub fn un_serial_host_attached(s: *mut UnSerial, port: u32, on: c_int);
+    pub fn un_serial_host_levels(s: *mut UnSerial, port: u32, levels: u32);
+    pub fn un_serial_host_rx(s: *mut UnSerial, port: u32, generation: u32, data: *const u8, len: usize) -> c_int;
+    pub fn un_serial_host_written(s: *mut UnSerial, port: u32, generation: u32, n: usize);
+    pub fn un_serial_host_event(s: *mut UnSerial, port: u32, generation: u32, bits: u32);
+    pub fn un_serial_init(s: *mut UnSerial) -> i32;
+    pub fn un_serial_open(s: *mut UnSerial, port: u32) -> i32;
+    pub fn un_serial_close(s: *mut UnSerial, port: u32);
+    pub fn un_serial_config(s: *mut UnSerial, port: u32, baud: u32, cfg: u32);
+    pub fn un_serial_write(s: *mut UnSerial, mem: *mut u8, mem_size: usize, port: u32, buf: u64, len: i32) -> i32;
+    pub fn un_serial_read(s: *mut UnSerial, mem: *mut u8, mem_size: usize, port: u32, buf: u64, max: i32) -> i32;
+    pub fn un_serial_set_signals(s: *mut UnSerial, port: u32, signals: u32);
+    pub fn un_serial_status(s: *mut UnSerial, port: u32) -> u32;
+}
