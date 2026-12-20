@@ -2,7 +2,7 @@
 //! WASI, the idle wait, fibers, block devices and the import table, with
 //! vendor/alpine.erofs as the distro disk.
 
-use std::ffi::{CStr, CString};
+use std::ffi::{c_char, CStr, CString};
 use std::path::Path;
 use std::ptr;
 use std::sync::mpsc;
@@ -21,21 +21,35 @@ fn distro() -> CString {
     CString::new(p.to_str().unwrap()).unwrap()
 }
 
-fn create(distro: &CString) -> K {
-    let cfg = UnKernelConfig {
+fn config(distro: *const c_char, overlay: *const c_char, boot: *const UnBootOverrides) -> UnKernelConfig {
+    UnKernelConfig {
         memory_mib: 512,
-        distro_path: distro.as_ptr(),
-        overlay_path: ptr::null(),
-        boot: ptr::null(),
+        distro_path: distro,
+        overlay_path: overlay,
+        boot,
         stack_size: 0,
         headroom: 0,
         cols: 0,
         rows: 0,
-    };
-    let mut err = [0 as std::ffi::c_char; 512];
-    let k = unsafe { un_kernel_create(&cfg, err.as_mut_ptr(), err.len()) };
-    assert!(!k.is_null(), "create: {}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
-    K(k)
+    }
+}
+
+fn try_create(cfg: &UnKernelConfig) -> Result<K, String> {
+    let mut err = [0 as c_char; 512];
+    let k = unsafe { un_kernel_create(cfg, err.as_mut_ptr(), err.len()) };
+    if k.is_null() {
+        Err(unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned())
+    } else {
+        Ok(K(k))
+    }
+}
+
+fn create(distro: &CString) -> K {
+    try_create(&config(distro.as_ptr(), ptr::null(), ptr::null())).unwrap_or_else(|e| panic!("create: {e}"))
+}
+
+fn none_with(cmdline: *const c_char) -> UnBootOverrides {
+    UnBootOverrides { initrd_mode: UN_INITRD_NONE, initrd_data: ptr::null(), initrd_len: 0, cmdline, has_disks: 0 }
 }
 
 struct Run {
@@ -112,6 +126,67 @@ fn the_pinned_kernel_boots_to_a_shell_and_reads_the_alpine_release() {
         let (reason, kind, _, msg) = run.stop();
         assert_eq!((reason, kind), (UN_HOST_STOP, UN_END_STOPPED), "round {round}: {msg}");
     }
+}
+
+#[test]
+fn a_custom_initrd_and_cmdline_are_copied_when_the_kernel_is_made() {
+    let d = distro();
+    // The bundled initrd and cmdline, passed as the caller's own buffers,
+    // which are wiped and freed before the boot.
+    let k = {
+        let mut n = 0usize;
+        let p = unsafe { un_bundled_initrd(&mut n) };
+        assert!(!p.is_null() && n > 0);
+        let mut initrd = unsafe { std::slice::from_raw_parts(p, n) }.to_vec();
+        let mut cn = 0usize;
+        let cp = unsafe { un_bundled_cmdline(&mut cn) };
+        assert!(!cp.is_null());
+        let cmdline = unsafe { CStr::from_ptr(cp) }.to_owned();
+        let mut ov = none_with(cmdline.as_ptr());
+        ov.initrd_mode = UN_INITRD_CUSTOM;
+        ov.initrd_data = initrd.as_ptr();
+        ov.initrd_len = initrd.len();
+        let k = try_create(&config(d.as_ptr(), ptr::null(), &ov)).unwrap_or_else(|e| panic!("create: {e}"));
+        initrd.fill(0);
+        drop(initrd);
+        let mut cmdline = cmdline.into_bytes();
+        cmdline.fill(b'x');
+        drop(cmdline);
+        k
+    };
+    let mut run = Run::start(k);
+    let at = run.wait_for(0, "Welcome to Alpine Linux v3.24", 120);
+    let at = run.wait_for(at, "\x1b[6n", 30);
+    run.send("\x1b[1;1R");
+    run.send("cat /etc/alpine-release\n");
+    run.wait_for(at, "3.24.4", 30);
+    let (reason, kind, _, msg) = run.stop();
+    assert_eq!((reason, kind), (UN_HOST_STOP, UN_END_STOPPED), "{msg}");
+}
+
+#[test]
+fn a_distro_needs_an_initrd_or_a_cmdline_as_in_the_js_host() {
+    let d = distro();
+    // No initrd, no cmdline: refused before any disk is opened (core.mjs:30283).
+    let ov = none_with(ptr::null());
+    let e = try_create(&config(d.as_ptr(), ptr::null(), &ov)).err().expect("a distro with no initrd and no cmdline");
+    assert!(e.contains("distro: the kernel has no initramfs to mount it"), "{e}");
+
+    // An explicit cmdline is the caller's choice: accepted.
+    let cmdline = CString::new("console=hvc0 root=/dev/wda ro").unwrap();
+    let ov = none_with(cmdline.as_ptr());
+    let k = try_create(&config(d.as_ptr(), ptr::null(), &ov)).unwrap_or_else(|e| panic!("explicit cmdline: {e}"));
+    unsafe { un_kernel_free(k.0) };
+
+    // A generic disk with no distro keeps the generic disk cmdline: accepted.
+    let path = std::env::temp_dir().join(format!("un-kernel-overlay-{}.img", std::process::id()));
+    std::fs::write(&path, vec![0u8; 1 << 20]).unwrap();
+    let overlay = CString::new(path.to_str().unwrap()).unwrap();
+    let ov = none_with(ptr::null());
+    let made = try_create(&config(ptr::null(), overlay.as_ptr(), &ov));
+    let _ = std::fs::remove_file(&path);
+    let k = made.unwrap_or_else(|e| panic!("a generic disk alone: {e}"));
+    unsafe { un_kernel_free(k.0) };
 }
 
 struct Scenario {

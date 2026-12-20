@@ -73,7 +73,15 @@ int un_kernel_new(uint32_t pages, UnKernel** out);
 
 /* A kernel ready to boot: memory, hosts and disks set up, the module
  * instantiated, the IRQ word and the initrd placement checked. Returns NULL
- * with a message in `err` (may be NULL) on failure. */
+ * with a message in `err` (may be NULL) on failure.
+ *
+ * `cfg` and everything it points to (paths, boot overrides, a custom
+ * initrd's bytes, the cmdline) are borrowed for this call only: the kernel
+ * opens the disks and copies the initrd and cmdline, so the caller may free
+ * them once it returns.
+ *
+ * As JS bootKernel (core.mjs:30283): a distro with UN_INITRD_NONE and no
+ * cmdline is refused, since the generic disk cmdline cannot mount it. */
 UnKernel* un_kernel_create(const UnKernelConfig* cfg, char* err, size_t err_len);
 
 /* Runs the guest from _start until it ends. Only once per kernel; make a

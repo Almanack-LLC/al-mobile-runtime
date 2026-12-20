@@ -108,19 +108,45 @@ UnKernel* un_kernel_create(const UnKernelConfig* cfg_in, char* err, size_t err_l
              (unsigned long long)pages, UN_KERNEL_MIN_PAGES, UN_KERNEL_MAX_PAGES);
         return NULL;
     }
+    /* Boot assets (task 4.6). has_disks follows the disks actually given. */
+    UnBootOverrides ov = cfg.boot ? *cfg.boot : (UnBootOverrides){0};
+    ov.has_disks = cfg.distro_path != NULL || cfg.overlay_path != NULL;
+    /* JS bootKernel (core.mjs:30283) refuses a distro with no initrd and no
+     * cmdline before opening any disk: the generic disk cmdline would not
+     * mount it. A generic disk alone (the overlay here) still takes that
+     * default. JS tests `!initrd`, and any bytes, even empty, are truthy:
+     * only UN_INITRD_NONE has no initrd (the pinned kernel bundles one). */
+    if (cfg.distro_path != NULL && ov.initrd_mode == UN_INITRD_NONE && ov.cmdline == NULL) {
+        errf(err, err_len,
+             "distro: the kernel has no initramfs to mount it (pass an initrd or a cmdline)");
+        return NULL;
+    }
+
     UnKernel* k = alloc_kernel((uint32_t)pages, (uint32_t)pages); /* JS: maximum = initial */
     if (k == NULL) {
         errf(err, err_len, "cannot allocate the kernel's memory (%u MiB)", cfg.memory_mib);
         return NULL;
     }
+    /* The config is borrowed for this call only: keep no caller pointer. */
     k->cfg = cfg;
+    k->cfg.distro_path = k->cfg.overlay_path = NULL;
+    k->cfg.boot = NULL;
     k->start = export_start;
     k->ret_from_fork = export_ret_from_fork;
 
-    /* Boot assets (task 4.6). has_disks follows the disks actually given. */
-    UnBootOverrides ov = cfg.boot ? *cfg.boot : (UnBootOverrides){0};
-    ov.has_disks = cfg.distro_path != NULL || cfg.overlay_path != NULL;
     un_boot_resolve(&ov, &k->boot);
+    /* A caller's initrd is read during boot (WASI keeps the pointer): copy
+     * it. The bundled one is read-only data of the binary. The cmdline is
+     * copied by un_wasi_new below. */
+    if (!k->boot.using_bundled_initrd && k->boot.initrd_data != NULL && k->boot.initrd_len > 0) {
+        k->initrd_copy = malloc(k->boot.initrd_len);
+        if (k->initrd_copy == NULL) {
+            errf(err, err_len, "cannot copy the initrd (%zu bytes)", k->boot.initrd_len);
+            goto fail;
+        }
+        memcpy(k->initrd_copy, k->boot.initrd_data, k->boot.initrd_len);
+        k->boot.initrd_data = k->initrd_copy;
+    }
 
     k->wait = un_wait_new();
     k->wasi = k->wait ? un_wasi_new(k->boot.cmdline, k->wait) : NULL;
@@ -286,6 +312,7 @@ void un_kernel_free(UnKernel* k) {
     un_wait_free(k->wait);
     m8_unkernelFreeInstance(&k->instance);
     un_memory_free(k->memory);
+    free(k->initrd_copy);
     free(k);
 }
 

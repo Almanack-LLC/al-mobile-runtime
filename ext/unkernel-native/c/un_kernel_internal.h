@@ -35,8 +35,11 @@ struct UnKernel {
     /* Set once the guest has ended: later raises are dropped (JS raiseIrq's
      * `if (!this.result)`). */
     _Atomic int ended;
-    UnKernelConfig cfg;
+    UnKernelConfig cfg;  /* its pointers are cleared: borrowed by create only */
     UnBootConfig boot;
+    /* The kernel's own copy of a caller-supplied initrd (boot.initrd_data
+     * then points here); NULL with the bundled one. */
+    uint8_t* initrd_copy;
     /* The guest entries: the kernel's _start and ret_from_fork exports,
      * replaced only by the C tests (c/un_kernel_test.c). */
     void (*start)(UnKernel* k);

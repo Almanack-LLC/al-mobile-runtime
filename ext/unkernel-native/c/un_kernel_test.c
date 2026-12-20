@@ -13,6 +13,10 @@
 #include "un_kernel_internal.h"
 
 enum { LOG_MAX = 32 };
+/* The scenario state is global (the test entries take no context); runs
+ * are serialized so that tests may call un_kernel_test_run from parallel
+ * threads (Rust's default test harness). */
+static pthread_mutex_t RUN_LOCK = PTHREAD_MUTEX_INITIALIZER;
 static int SCEN;
 static uint64_t LOG[LOG_MAX];
 static size_t NLOG;
@@ -135,11 +139,22 @@ static void test_ret_from_fork(UnKernel* k, uint64_t prev, uint64_t next) {
     }
 }
 
+static int run_locked(int scen, const UnKernelConfig* cfg, uint64_t* log, size_t n, size_t* nlog,
+                      UnKernelResult* result, uint32_t* after);
+
 /* Runs scenario `scen` on a kernel made with `cfg`. Fills the log and the
  * result; returns the result's reason, or -1 if the kernel could not be
  * made. After the run, an IRQ raised is dropped: *after is the word then. */
 int un_kernel_test_run(int scen, const UnKernelConfig* cfg, uint64_t* log, size_t n, size_t* nlog,
                        UnKernelResult* result, uint32_t* after) {
+    pthread_mutex_lock(&RUN_LOCK);
+    int reason = run_locked(scen, cfg, log, n, nlog, result, after);
+    pthread_mutex_unlock(&RUN_LOCK);
+    return reason;
+}
+
+static int run_locked(int scen, const UnKernelConfig* cfg, uint64_t* log, size_t n, size_t* nlog,
+                      UnKernelResult* result, uint32_t* after) {
     SCEN = scen;
     NLOG = 0;
     char err[256];
