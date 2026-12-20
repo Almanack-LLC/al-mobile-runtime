@@ -222,10 +222,32 @@ fn an_overlay_write_gathers_its_segments_first() {
     assert_eq!(g.submit(&b), 0);
     let (_, got) = g.read(&b, 0, 1024, 1024);
     assert_eq!(got, vec![0x5A; 1024]);
+    // A write whose segments are all empty writes nothing and succeeds.
+    g.req(0, OP_WRITE, 2, 0, &[(DATA as u64, 0), (DATA as u64, 0)]);
+    assert_eq!(g.submit(&b), 0);
+    assert_eq!(unsafe { un_block_overlay_blocks(b.0, 0) }, 1);
     // A write whose segments run past the disk is refused.
     g.req(0, OP_WRITE, 30, 512, &[(DATA as u64, 2048)]);
     assert_eq!(g.submit(&b), -5);
     assert_eq!(fs::read(&p).unwrap(), img);
+}
+
+/// A FIFO is refused at once, without waiting for a writer to open it.
+#[test]
+fn a_fifo_is_refused_without_blocking() {
+    let p = std::env::temp_dir().join(format!("unkernel-block-{}-fifo", std::process::id()));
+    let _ = fs::remove_file(&p);
+    let c = CString::new(p.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let q = p.clone();
+    std::thread::spawn(move || {
+        let b = Block::new();
+        tx.send((b.overlay(&q), b.distro(&q))).unwrap();
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+    let _ = fs::remove_file(&p);
+    assert_eq!(got.expect("adding a FIFO blocked"), (-1, -1));
 }
 
 /// The pinned distro image (fetched by `mise run n1-fetch`): probed as

@@ -146,10 +146,15 @@ static int ov_current(const Disk* d, uint64_t blk, uint8_t* dst) {
 
 static int add_disk(UnBlock* b, const char* path, int overlay, int probe) {
     if (b == NULL || path == NULL || b->ndisks >= UN_BLOCK_MAX_DISKS) return -1;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    /* O_NONBLOCK so that opening a FIFO cannot wait for a writer before
+     * the type check rejects it; regular files ignore the flag, which is
+     * cleared again before any read. */
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return -1;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+    int fl;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (fl = fcntl(fd, F_GETFL)) < 0 ||
+        fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) != 0) {
         close(fd);
         return -1;
     }
@@ -354,8 +359,9 @@ int32_t un_block_submit(UnBlock* b, uint8_t* mem, size_t mem_size, uint64_t req)
         }
         /* JS gathers the segments first: copy them out before writing, so
          * a segment that overlaps another cannot change what is written. */
-        uint8_t* data = total ? malloc((size_t)total) : NULL;
-        if (total && data == NULL) {
+        if (total == 0) break; /* nothing to write (all segments empty) */
+        uint8_t* data = malloc((size_t)total);
+        if (data == NULL) {
             rc = E_IO;
             break;
         }
@@ -364,7 +370,7 @@ int32_t un_block_submit(UnBlock* b, uint8_t* mem, size_t mem_size, uint64_t req)
             memcpy(data + o, segs[i].p, segs[i].len);
             o += segs[i].len;
         }
-        if (total && ov_write(d, off, data, total) != 0) rc = E_IO;
+        if (ov_write(d, off, data, total) != 0) rc = E_IO;
         free(data);
         break;
     }
