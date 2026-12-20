@@ -292,3 +292,146 @@ unsafe extern "C" {
     pub fn un_block_reap(b: *mut UnBlock) -> u64;
     pub fn un_block_overlay_blocks(b: *const UnBlock, dev: u32) -> usize;
 }
+
+// Absent/disabled device kernel imports (c/un_absent.{h,c}, task 4.4).
+unsafe extern "C" {
+    // fb (3)
+    pub fn un_absent_wasm_driver_fb_init(instance: *mut c_void) -> u64;
+    pub fn un_absent_wasm_driver_fb_mode(instance: *mut c_void) -> u32;
+    pub fn un_absent_wasm_driver_fb_attach(
+        instance: *mut c_void,
+        pixels: u64,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: u32,
+    ) -> u32;
+
+    // usb (7)
+    pub fn un_absent_wasm_driver_usb_init(instance: *mut c_void) -> u32;
+    pub fn un_absent_wasm_driver_usb_port(instance: *mut c_void, slot: u32) -> u32;
+    pub fn un_absent_wasm_driver_usb_cancel(instance: *mut c_void, id: u32);
+    pub fn un_absent_wasm_driver_usb_port_op(instance: *mut c_void, slot: u32, op: u32) -> u32;
+    pub fn un_absent_wasm_driver_usb_reap(instance: *mut c_void, ptr: u64, max: u32) -> u32;
+    pub fn un_absent_wasm_driver_usb_changed(instance: *mut c_void) -> u32;
+    pub fn un_absent_wasm_driver_usb_submit(instance: *mut c_void, ptr: u64) -> u32;
+
+    // input (3)
+    pub fn un_absent_wasm_driver_input_init(instance: *mut c_void) -> u64;
+    pub fn un_absent_wasm_driver_input_read(instance: *mut c_void, buf: u64, max: u64) -> u64;
+    pub fn un_absent_wasm_driver_input_state(instance: *mut c_void, mask: u32);
+
+    // camera (3)
+    pub fn un_absent_wasm_driver_camera_init(instance: *mut c_void) -> u64;
+    pub fn un_absent_wasm_driver_camera_frame(
+        instance: *mut c_void,
+        buf: u64,
+        bytes: u64,
+        idp: u64,
+        chunkp: u64,
+    ) -> u64;
+    pub fn un_absent_wasm_driver_camera_stream(
+        instance: *mut c_void,
+        fourcc: u32,
+        width: u32,
+        height: u32,
+        num: u32,
+        den: u32,
+        bitrate: u32,
+        gop: u32,
+    );
+
+    // bt (8)
+    pub fn un_absent_wasm_driver_bt_init(instance: *mut c_void) -> u32;
+    pub fn un_absent_wasm_driver_bt_status(instance: *mut c_void) -> u32;
+    pub fn un_absent_wasm_driver_bt_info(instance: *mut c_void, id: u32) -> u32;
+    pub fn un_absent_wasm_driver_bt_rx_len(instance: *mut c_void, id: u32) -> u32;
+    pub fn un_absent_wasm_driver_bt_recv(instance: *mut c_void, id: u32, buf: u64, max: u32) -> u32;
+    pub fn un_absent_wasm_driver_bt_open(instance: *mut c_void, id: u32) -> u32;
+    pub fn un_absent_wasm_driver_bt_close(instance: *mut c_void, id: u32);
+    pub fn un_absent_wasm_driver_bt_send(instance: *mut c_void, id: u32, buf: u64, len: u32) -> u32;
+
+    // sound (5)
+    pub fn un_absent_wasm_driver_sound_init(instance: *mut c_void) -> u64;
+    pub fn un_absent_wasm_driver_sound_capture_event(
+        instance: *mut c_void,
+        event: u32,
+        rate: u32,
+        channels: u32,
+        format: u32,
+    );
+    pub fn un_absent_wasm_driver_sound_event(
+        instance: *mut c_void,
+        event: u32,
+        rate: u32,
+        channels: u32,
+        format: u32,
+    );
+    pub fn un_absent_wasm_driver_sound_read(instance: *mut c_void, buf: u64, bytes: u64) -> u64;
+    pub fn un_absent_wasm_driver_sound_write(instance: *mut c_void, buf: u64, bytes: u64) -> u64;
+
+    // shm (5)
+    pub fn un_absent_wasm_driver_shm_init(instance: *mut c_void, req_size: u32) -> u32;
+    pub fn un_absent_wasm_driver_shm_request(instance: *mut c_void, buf: u64, max: u32) -> u32;
+    pub fn un_absent_wasm_driver_shm_reply(instance: *mut c_void, tag: u32, result: u32);
+    pub fn un_absent_wasm_driver_shm_detach(instance: *mut c_void, id: u32);
+    pub fn un_absent_wasm_driver_shm_attach(
+        instance: *mut c_void,
+        id: u32,
+        flags: u32,
+        generation: u32,
+        size: u64,
+        pages: u64,
+        npages: u32,
+    );
+
+    // net (4)
+    pub fn un_absent_wasm_driver_net_init(instance: *mut c_void, mac: u64) -> u64;
+    pub fn un_absent_wasm_driver_net_rx_len(instance: *mut c_void) -> u64;
+    pub fn un_absent_wasm_driver_net_recv(instance: *mut c_void, buf: u64, max: u64) -> u64;
+    pub fn un_absent_wasm_driver_net_send(instance: *mut c_void, buf: u64, len: u64) -> u64;
+
+    // vsock (5)
+    pub fn un_absent_wasm_driver_vsock_init(instance: *mut c_void, guest_cid: u32, rx_max: u32) -> u32;
+    pub fn un_absent_wasm_driver_vsock_send(instance: *mut c_void, hdr: u64, data: u64, len: u32) -> u32;
+    pub fn un_absent_wasm_driver_vsock_rx_len(instance: *mut c_void) -> u32;
+    pub fn un_absent_wasm_driver_vsock_recv(instance: *mut c_void, buf: u64, max: u32) -> u32;
+    pub fn un_absent_wasm_driver_vsock_keep(instance: *mut c_void, guest_port: u32, host_port: u32) -> u32;
+
+    // virtio (9)
+    pub fn un_absent_wasm_driver_virtio_init(instance: *mut c_void, index: u32) -> u32;
+    pub fn un_absent_wasm_driver_virtio_features(instance: *mut c_void, dev: u32) -> u64;
+    pub fn un_absent_wasm_driver_virtio_set_features(instance: *mut c_void, dev: u32, features: u64) -> u32;
+    pub fn un_absent_wasm_driver_virtio_config(
+        instance: *mut c_void,
+        dev: u32,
+        offset: u32,
+        buf: u64,
+        len: u32,
+        write: u32,
+    );
+    pub fn un_absent_wasm_driver_virtio_status(instance: *mut c_void, dev: u32, status: u32);
+    pub fn un_absent_wasm_driver_virtio_queue_max(instance: *mut c_void, dev: u32, index: u32) -> u32;
+    pub fn un_absent_wasm_driver_virtio_queue_set(
+        instance: *mut c_void,
+        dev: u32,
+        index: u32,
+        num: u32,
+        desc: u64,
+        avail: u64,
+        used: u64,
+    ) -> u32;
+    pub fn un_absent_wasm_driver_virtio_interrupt(instance: *mut c_void, dev: u32) -> u32;
+    pub fn un_absent_wasm_driver_virtio_notify(instance: *mut c_void, dev: u32, index: u32);
+
+    // JIT off (3)
+    pub fn un_absent_kw_host_jit_caps(instance: *mut c_void) -> u32;
+    pub fn un_absent_kw_host_jit_free(instance: *mut c_void, slot: u32);
+    pub fn un_absent_kw_host_jit_compile(
+        instance: *mut c_void,
+        ptr: u64,
+        len: u64,
+        slot: u32,
+        flags: u32,
+    ) -> u32;
+}
