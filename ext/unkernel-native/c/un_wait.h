@@ -66,6 +66,11 @@ void un_wait_set_stdin_queued(UnWaitState* st, size_t bytes);
  * elsewhere): wakes any blocked poll_oneoff and transfers to root without
  * returning, matching the JS host's k.result check. */
 void un_wait_request_end(UnWaitState* st, int reason);
+/* Kernel thread only: if the guest is ending (un_wait_request_end or an
+ * exit), transfers to the root context and does not return; otherwise
+ * returns at once. The safe point of imports other than poll_oneoff and
+ * sched_yield (wasm_switch_to). */
+void un_wait_safe_point(UnWaitState* st);
 
 /* Read current counters / exit status. */
 UnWaitStats un_wait_stats(UnWaitState* st);

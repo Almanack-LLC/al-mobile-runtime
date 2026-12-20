@@ -185,6 +185,18 @@ static void transfer_end(int reason, uint32_t exit_code) {
     un_host_end(reason);
 }
 
+void un_wait_safe_point(UnWaitState* st) {
+    if (st == NULL) return;
+    pthread_mutex_lock(&st->mu);
+    if (st->ending) {
+        int reason = st->end_reason;
+        uint32_t code = st->exit_code;
+        pthread_mutex_unlock(&st->mu);
+        transfer_end(reason, code);
+    }
+    pthread_mutex_unlock(&st->mu);
+}
+
 UnWaitStats un_wait_stats(UnWaitState* st) {
     pthread_mutex_lock(&st->mu);
     UnWaitStats s = st->stats;
