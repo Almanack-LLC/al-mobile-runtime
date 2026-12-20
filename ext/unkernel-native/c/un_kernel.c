@@ -111,12 +111,16 @@ UnKernel* un_kernel_create(const UnKernelConfig* cfg_in, char* err, size_t err_l
     /* Boot assets (task 4.6). has_disks follows the disks actually given. */
     UnBootOverrides ov = cfg.boot ? *cfg.boot : (UnBootOverrides){0};
     ov.has_disks = cfg.distro_path != NULL || cfg.overlay_path != NULL;
+    UnBootConfig boot;
+    un_boot_resolve(&ov, &boot);
     /* JS bootKernel (core.mjs:30283) refuses a distro with no initrd and no
      * cmdline before opening any disk: the generic disk cmdline would not
      * mount it. A generic disk alone (the overlay here) still takes that
-     * default. JS tests `!initrd`, and any bytes, even empty, are truthy:
-     * only UN_INITRD_NONE has no initrd (the pinned kernel bundles one). */
-    if (cfg.distro_path != NULL && ov.initrd_mode == UN_INITRD_NONE && ov.cmdline == NULL) {
+     * default. Judged on the resolved initrd, as JS tests `!initrd`: none is
+     * UN_INITRD_NONE, a custom one with NULL bytes, or a missing bundled one;
+     * custom bytes, even zero-length, are present (a JS Uint8Array is
+     * truthy). */
+    if (cfg.distro_path != NULL && boot.initrd_data == NULL && ov.cmdline == NULL) {
         errf(err, err_len,
              "distro: the kernel has no initramfs to mount it (pass an initrd or a cmdline)");
         return NULL;
@@ -134,7 +138,7 @@ UnKernel* un_kernel_create(const UnKernelConfig* cfg_in, char* err, size_t err_l
     k->start = export_start;
     k->ret_from_fork = export_ret_from_fork;
 
-    un_boot_resolve(&ov, &k->boot);
+    k->boot = boot;
     /* A caller's initrd is read during boot (WASI keeps the pointer): copy
      * it. The bundled one is read-only data of the binary. The cmdline is
      * copied by un_wasi_new below. */

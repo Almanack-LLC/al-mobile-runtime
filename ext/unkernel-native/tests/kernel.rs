@@ -178,6 +178,23 @@ fn a_distro_needs_an_initrd_or_a_cmdline_as_in_the_js_host() {
     let e = try_create(&config(d.as_ptr(), ptr::null(), &ov)).err().expect("a distro with no initrd and no cmdline");
     assert!(e.contains("distro: the kernel has no initramfs to mount it"), "{e}");
 
+    // A custom initrd with no bytes is no initrd either: refused too.
+    let mut ov = none_with(ptr::null());
+    ov.initrd_mode = UN_INITRD_CUSTOM;
+    ov.initrd_len = 4096;
+    let e = try_create(&config(d.as_ptr(), ptr::null(), &ov)).err().expect("a distro with a NULL custom initrd and no cmdline");
+    assert!(e.contains("distro: the kernel has no initramfs to mount it"), "{e}");
+
+    // Custom bytes of length 0 are an initrd, as an empty Uint8Array is
+    // truthy in JS: accepted (the default cmdline is then rdinit=/init).
+    let empty = [0u8; 1];
+    let mut ov = none_with(ptr::null());
+    ov.initrd_mode = UN_INITRD_CUSTOM;
+    ov.initrd_data = empty.as_ptr();
+    ov.initrd_len = 0;
+    let k = try_create(&config(d.as_ptr(), ptr::null(), &ov)).unwrap_or_else(|e| panic!("zero-length custom initrd: {e}"));
+    unsafe { un_kernel_free(k.0) };
+
     // An explicit cmdline is the caller's choice: accepted.
     let cmdline = CString::new("console=hvc0 root=/dev/wda ro").unwrap();
     let ov = none_with(cmdline.as_ptr());

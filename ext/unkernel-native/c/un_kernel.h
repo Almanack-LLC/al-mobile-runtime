@@ -80,8 +80,10 @@ int un_kernel_new(uint32_t pages, UnKernel** out);
  * opens the disks and copies the initrd and cmdline, so the caller may free
  * them once it returns.
  *
- * As JS bootKernel (core.mjs:30283): a distro with UN_INITRD_NONE and no
- * cmdline is refused, since the generic disk cmdline cannot mount it. */
+ * As JS bootKernel (core.mjs:30283): a distro with no initrd (UN_INITRD_NONE,
+ * or UN_INITRD_CUSTOM with NULL bytes) and no cmdline is refused, since the
+ * generic disk cmdline cannot mount it. Custom bytes of length 0 count as an
+ * initrd, as an empty Uint8Array does in JS. */
 UnKernel* un_kernel_create(const UnKernelConfig* cfg, char* err, size_t err_len);
 
 /* Runs the guest from _start until it ends. Only once per kernel; make a
