@@ -159,6 +159,123 @@ unsafe extern "C" {
     pub fn un_boot_resolve(overrides: *const UnBootOverrides, out: *mut UnBootConfig);
 }
 
+// Standalone WASI + console module (c/un_wasi.{h,c}, task 4.1).
+#[repr(C)]
+pub struct UnWasi {
+    _private: [u8; 0],
+}
+
+unsafe extern "C" {
+    pub fn un_wasi_new(cmdline: *const c_char, wait: *mut UnWaitState) -> *mut UnWasi;
+    pub fn un_wasi_free(w: *mut UnWasi);
+    pub fn un_wasi_add_file(w: *mut UnWasi, name: *const c_char, data: *const u8, len: usize) -> c_int;
+    pub fn un_wasi_push_stdin(w: *mut UnWasi, data: *const u8, len: usize) -> c_int;
+    pub fn un_wasi_stdin_queued(w: *mut UnWasi) -> usize;
+    pub fn un_wasi_take_console_out(w: *mut UnWasi, dst: *mut u8, cap: usize) -> usize;
+    pub fn un_wasi_stderr_copy(w: *mut UnWasi, dst: *mut c_char, cap: usize) -> usize;
+    pub fn un_wasi_set_console_size(w: *mut UnWasi, cols: u32, rows: u32);
+    pub fn un_wasi_console_size(w: *mut UnWasi) -> u32;
+
+    pub fn un_wasi_args_sizes_get(w: *mut UnWasi, mem: *mut u8, mem_size: usize, argc_ptr: u32, size_ptr: u32) -> u32;
+    pub fn un_wasi_args_get(w: *mut UnWasi, mem: *mut u8, mem_size: usize, argv_ptr: u32, buf_ptr: u32) -> u32;
+    pub fn un_wasi_clock_time_get(
+        w: *mut UnWasi,
+        mem: *mut u8,
+        mem_size: usize,
+        id: u32,
+        precision: u64,
+        time_ptr: u32,
+    ) -> u32;
+    pub fn un_wasi_random_get(mem: *mut u8, mem_size: usize, buf_ptr: u32, len: u32) -> u32;
+    pub fn un_wasi_fd_write(
+        w: *mut UnWasi,
+        mem: *mut u8,
+        mem_size: usize,
+        fd: u32,
+        iovs: u32,
+        n: u32,
+        nwritten_ptr: u32,
+    ) -> u32;
+    pub fn un_wasi_fd_read(
+        w: *mut UnWasi,
+        mem: *mut u8,
+        mem_size: usize,
+        fd: u32,
+        iovs: u32,
+        n: u32,
+        nread_ptr: u32,
+    ) -> u32;
+    pub fn un_wasi_fd_close(w: *mut UnWasi, fd: u32) -> u32;
+    pub fn un_wasi_fd_filestat_get(w: *mut UnWasi, mem: *mut u8, mem_size: usize, fd: u32, buf_ptr: u32) -> u32;
+    pub fn un_wasi_fd_prestat_get(w: *mut UnWasi, mem: *mut u8, mem_size: usize, fd: u32, buf_ptr: u32) -> u32;
+    pub fn un_wasi_fd_prestat_dir_name(
+        w: *mut UnWasi,
+        mem: *mut u8,
+        mem_size: usize,
+        fd: u32,
+        path_ptr: u32,
+        len: u32,
+    ) -> u32;
+    pub fn un_wasi_path_open(
+        w: *mut UnWasi,
+        mem: *mut u8,
+        mem_size: usize,
+        dirfd: u32,
+        dirflags: u32,
+        path_ptr: u32,
+        path_len: u32,
+        oflags: u32,
+        rights_base: u64,
+        rights_inheriting: u64,
+        fdflags: u32,
+        opened_ptr: u32,
+    ) -> u32;
+}
+
+// Standalone serial device module (c/un_serial.{h,c}, task 4.1 follow-up).
+#[repr(C)]
+pub struct UnSerial {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct UnSerialMsg {
+    pub op: c_int,
+    pub port: u32,
+    pub generation: u32,
+    pub baud: u32,
+    pub cfg: u32,
+    pub signals: u32,
+    pub ports: u32,
+    pub data: *const u8,
+    pub len: usize,
+}
+
+unsafe extern "C" {
+    pub fn un_serial_new(
+        nports: u32,
+        raise_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+        raise_ctx: *mut c_void,
+        send_fn: Option<unsafe extern "C" fn(*mut c_void, *const UnSerialMsg)>,
+        send_ctx: *mut c_void,
+    ) -> *mut UnSerial;
+    pub fn un_serial_free(s: *mut UnSerial);
+    pub fn un_serial_host_attached(s: *mut UnSerial, port: u32, on: c_int);
+    pub fn un_serial_host_levels(s: *mut UnSerial, port: u32, levels: u32);
+    pub fn un_serial_host_rx(s: *mut UnSerial, port: u32, generation: u32, data: *const u8, len: usize) -> c_int;
+    pub fn un_serial_host_written(s: *mut UnSerial, port: u32, generation: u32, n: usize);
+    pub fn un_serial_host_event(s: *mut UnSerial, port: u32, generation: u32, bits: u32);
+    pub fn un_serial_init(s: *mut UnSerial) -> i32;
+    pub fn un_serial_open(s: *mut UnSerial, port: u32) -> i32;
+    pub fn un_serial_close(s: *mut UnSerial, port: u32);
+    pub fn un_serial_config(s: *mut UnSerial, port: u32, baud: u32, cfg: u32);
+    pub fn un_serial_write(s: *mut UnSerial, mem: *mut u8, mem_size: usize, port: u32, buf: u64, len: i32) -> i32;
+    pub fn un_serial_read(s: *mut UnSerial, mem: *mut u8, mem_size: usize, port: u32, buf: u64, max: i32) -> i32;
+    pub fn un_serial_set_signals(s: *mut UnSerial, port: u32, signals: u32);
+    pub fn un_serial_status(s: *mut UnSerial, port: u32) -> u32;
+}
+
 // Block devices (c/un_block.{h,c}, task 4.2).
 #[repr(C)]
 pub struct UnBlock {
