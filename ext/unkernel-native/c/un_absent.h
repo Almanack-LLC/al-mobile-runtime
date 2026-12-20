@@ -1,11 +1,17 @@
 /* Absent/disabled device kernel imports (design D8, task 4.4).
  *
  * Pure C (no Rust frames on kernel fibers, design D2). Ports the pinned JS
- * host's exact behavior for disabled or absent devices from
- * `node-project/node_modules/unkernel/dist/_chunks/core.mjs` across all 55
- * non-core imports: fb (3), usb (7), input (3), camera (3), bt (8),
- * sound (5), shm (5), net (4), vsock (5, until task 4.3), virtio (9),
- * and JIT off (3).
+ * host's (`node-project/node_modules/unkernel/dist/_chunks/core.mjs`)
+ * absent-device probe contract across all 55 non-core imports: fb (3),
+ * usb (7), input (3), camera (3), bt (8), sound (5), shm (5), net (4),
+ * vsock (5, until task 4.3), virtio (9), and JIT off (3).
+ *
+ * Deliberate exception to the plan's throw-on-unexpected-call rule for calls
+ * made after a failed `*_init` probe: these adapters never dereference guest
+ * memory, returning the disabled error or acting as a no-op instead (in
+ * particular `usb_submit` returns -19 without reading the descriptor,
+ * `shm_attach` is a no-op without reading the page list, and `fb_attach`
+ * returns 0).
  *
  * Each function has the exact wasm signature from `vendor/unkernel.wasm`
  * (`i32` -> `uint32_t`, `i64` -> `uint64_t`) preceded by `wasmModuleInstance*`. */

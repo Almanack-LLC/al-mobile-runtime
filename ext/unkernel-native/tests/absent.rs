@@ -28,6 +28,11 @@ fn fb_usb_input_camera_absent_values() {
         assert_eq!(un_absent_wasm_driver_usb_reap(inst, 0x1000, 8), 0);
         assert_eq!(un_absent_wasm_driver_usb_changed(inst), 0);
         assert_eq!(un_absent_wasm_driver_usb_submit(inst, 0x1000), ENODEV_U32);
+        // Deliberate post-failed-probe behavior: out-of-range descriptor
+        // pointers return -19 without touching guest memory or faulting.
+        assert_eq!(un_absent_wasm_driver_usb_submit(inst, 0), ENODEV_U32);
+        assert_eq!(un_absent_wasm_driver_usb_submit(inst, 1u64 << 40), ENODEV_U32);
+        assert_eq!(un_absent_wasm_driver_usb_submit(inst, u64::MAX), ENODEV_U32);
 
         // input (3): InputHost enabled: false (core.mjs:21370-21400)
         assert_eq!(un_absent_wasm_driver_input_init(inst), ENODEV_U64);

@@ -1,7 +1,10 @@
 /* Absent/disabled device kernel imports (design D8, task 4.4); see un_absent.h.
  *
- * Every return value and no-op is cited to its exact line in the pinned JS host
- * `node-project/node_modules/unkernel/dist/_chunks/core.mjs`. */
+ * Matches the pinned JS host's (`core.mjs`) absent-device probe contract.
+ * Post-failed-probe calls that in JS touch guest memory (`usb_submit`,
+ * `shm_attach`, `fb_attach`) intentionally return their disabled error or
+ * no-op without reading guest memory (deliberate exception to throwing on
+ * unexpected post-probe calls). */
 #include "un_absent.h"
 
 #define UN_ENODEV_U32 ((uint32_t)(int32_t)-19)
@@ -38,7 +41,9 @@ uint32_t un_absent_wasm_driver_fb_attach(
     (void)height;
     (void)stride;
     (void)format;
-    /* core.mjs:11829,11842: 0 on detach / unusable framebuffer */
+    /* Deliberate post-failed-probe exception: JS (core.mjs:11818-11842) would
+     * attach and return #physical(mode) for a valid pixels address even when
+     * disabled, but fb_init returned -19 so the kernel never attaches. Return 0. */
     return 0u;
 }
 
@@ -88,7 +93,10 @@ uint32_t un_absent_wasm_driver_usb_changed(wasmModuleInstance* instance) {
 uint32_t un_absent_wasm_driver_usb_submit(wasmModuleInstance* instance, uint64_t ptr) {
     (void)instance;
     (void)ptr;
-    /* core.mjs:6773: if (!s || slot >= this.ports || !s.connected || !this.end) return -19 */
+    /* Deliberate post-failed-probe exception: JS (core.mjs:6767-6773) builds
+     * a DataView on `ptr` (and can throw on an out-of-range pointer) before
+     * returning -19 when ports == 0. Native rejects early with -19 without
+     * reading guest memory. */
     return UN_ENODEV_U32;
 }
 
@@ -318,7 +326,9 @@ void un_absent_wasm_driver_shm_attach(
     (void)size;
     (void)pages;
     (void)npages;
-    /* core.mjs:4444-4465: no-op when shm is disabled */
+    /* Deliberate post-failed-probe exception: JS (core.mjs:4444-4465) reads
+     * the page list and registers the attachment even when shm_init would
+     * return -19. Native treats this as a no-op without reading guest memory. */
 }
 
 /* ---- net (Kernel.netImports, opts.net unset) -------------------------- */
