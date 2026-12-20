@@ -78,8 +78,8 @@ static size_t sq_pop(SerialQueue* q, uint8_t* dst, size_t max) {
     return take;
 }
 
-static int range_ok(size_t mem_size, uint32_t off, size_t len) {
-    return (size_t)off <= mem_size && len <= mem_size - (size_t)off;
+static int range_ok(size_t mem_size, uint64_t off, size_t len) {
+    return off <= (uint64_t)mem_size && (uint64_t)len <= (uint64_t)mem_size - off;
 }
 
 typedef struct {
@@ -322,7 +322,7 @@ void un_serial_config(UnSerial* s, uint32_t port, uint32_t baud, uint32_t cfg) {
     maybe_send(s, &msg);
 }
 
-int32_t un_serial_write(UnSerial* s, uint8_t* mem, size_t mem_size, uint32_t port, uint32_t buf, int32_t len) {
+int32_t un_serial_write(UnSerial* s, uint8_t* mem, size_t mem_size, uint32_t port, uint64_t buf, int32_t len) {
     if (s == NULL || port >= s->nports || len <= 0) return 0;
 
     size_t n = 0;
@@ -335,14 +335,14 @@ int32_t un_serial_write(UnSerial* s, uint8_t* mem, size_t mem_size, uint32_t por
     } else {
         size_t room = UN_SERIAL_TX_WINDOW > p->tx_out ? UN_SERIAL_TX_WINDOW - p->tx_out : 0;
         n = (size_t)len < room ? (size_t)len : room;
-        if (n < (size_t)len) {
-            p->tx_short = 1;
-        }
-        if (n > 0) {
-            if (mem == NULL || !range_ok(mem_size, buf, n)) {
-                n = 0;
-            } else {
-                memcpy(s->tx_buf, mem + buf, n);
+        if (n > 0 && (mem == NULL || !range_ok(mem_size, buf, n))) {
+            n = 0;
+        } else {
+            if (n < (size_t)len) {
+                p->tx_short = 1;
+            }
+            if (n > 0) {
+                memcpy(s->tx_buf, mem + (size_t)buf, n);
                 p->tx_out += n;
             }
         }
@@ -361,7 +361,7 @@ int32_t un_serial_write(UnSerial* s, uint8_t* mem, size_t mem_size, uint32_t por
     return (int32_t)n;
 }
 
-int32_t un_serial_read(UnSerial* s, uint8_t* mem, size_t mem_size, uint32_t port, uint32_t buf, int32_t max) {
+int32_t un_serial_read(UnSerial* s, uint8_t* mem, size_t mem_size, uint32_t port, uint64_t buf, int32_t max) {
     if (s == NULL || port >= s->nports || max <= 0) return 0;
 
     pthread_mutex_lock(&s->mu);
@@ -369,7 +369,7 @@ int32_t un_serial_read(UnSerial* s, uint8_t* mem, size_t mem_size, uint32_t port
     size_t take = (size_t)max < p->rx.len ? (size_t)max : p->rx.len;
     size_t n = 0;
     if (take > 0 && mem != NULL && range_ok(mem_size, buf, take)) {
-        n = sq_pop(&p->rx, mem + buf, take);
+        n = sq_pop(&p->rx, mem + (size_t)buf, take);
     }
     pthread_mutex_unlock(&s->mu);
 

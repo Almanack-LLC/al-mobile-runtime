@@ -253,3 +253,46 @@ fn levels_change_and_hangup_protocol() {
     assert_eq!(unsafe { un_serial_host_rx(s.raw, 0, 1, b"after".as_ptr(), 5) }, 0);
     assert_eq!(unsafe { un_serial_write(s.raw, mem.as_mut_ptr(), mem.len(), 0, 0, 10) }, 10);
 }
+
+#[test]
+fn buf_bounds_and_memory64_addresses() {
+    let s = Serial::new(1);
+    unsafe { un_serial_host_attached(s.raw, 0, 1) };
+    assert_eq!(unsafe { un_serial_open(s.raw, 0) }, 0); // gen 1
+    s.h.take_msgs();
+
+    let mut mem = vec![b'Z'; 64];
+
+    // Write straddling end of memory, at end, above 4 GiB, and near u64::MAX:
+    // all return 0, send nothing, and do NOT set tx_short (even when len > TX_WINDOW).
+    assert_eq!(unsafe { un_serial_write(s.raw, mem.as_mut_ptr(), mem.len(), 0, 60, 8) }, 0);
+    assert_eq!(unsafe { un_serial_write(s.raw, mem.as_mut_ptr(), mem.len(), 0, 64, 1) }, 0);
+    assert_eq!(unsafe { un_serial_write(s.raw, mem.as_mut_ptr(), mem.len(), 0, (1u64 << 33) + 4, 5000) }, 0);
+    assert_eq!(unsafe { un_serial_write(s.raw, mem.as_mut_ptr(), mem.len(), 0, u64::MAX - 2, 4) }, 0);
+    assert!(s.h.take_msgs().is_empty());
+    // Because tx_short was not poisoned, host_written must not fire EV_TX_LOW (512).
+    unsafe { un_serial_host_written(s.raw, 0, 1, 1) };
+    assert_eq!(s.h.raises(), 0);
+    assert_eq!(unsafe { un_serial_status(s.raw, 0) }, STATUS_ATTACHED | STATUS_TX_EMPTY);
+
+    // Valid write right up to the end of memory succeeds.
+    assert_eq!(unsafe { un_serial_write(s.raw, mem.as_mut_ptr(), mem.len(), 0, 60, 4) }, 4);
+    let msgs = s.h.take_msgs();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!((msgs[0].op, msgs[0].len, msgs[0].data.as_slice()), (MSG_WRITE, 4, b"ZZZZ".as_slice()));
+
+    // Queue 4 RX bytes, then attempt out-of-range reads (straddling end, above 4 GiB, near u64::MAX):
+    // none may consume the RX queue or emit CONSUMED.
+    assert_eq!(unsafe { un_serial_host_rx(s.raw, 0, 1, b"abcd".as_ptr(), 4) }, 1);
+    assert_eq!(unsafe { un_serial_read(s.raw, mem.as_mut_ptr(), mem.len(), 0, 62, 4) }, 0);
+    assert_eq!(unsafe { un_serial_read(s.raw, mem.as_mut_ptr(), mem.len(), 0, 1u64 << 33, 4) }, 0);
+    assert_eq!(unsafe { un_serial_read(s.raw, mem.as_mut_ptr(), mem.len(), 0, u64::MAX - 1, 4) }, 0);
+    assert!(s.h.take_msgs().is_empty());
+
+    // Valid read right up to the end of memory receives all 4 bytes intact.
+    assert_eq!(unsafe { un_serial_read(s.raw, mem.as_mut_ptr(), mem.len(), 0, 60, 4) }, 4);
+    assert_eq!(&mem[60..64], b"abcd");
+    let msgs = s.h.take_msgs();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!((msgs[0].op, msgs[0].len), (MSG_CONSUMED, 4));
+}

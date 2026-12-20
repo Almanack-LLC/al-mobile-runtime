@@ -270,8 +270,8 @@ unsafe extern "C" {
     pub fn un_serial_open(s: *mut UnSerial, port: u32) -> i32;
     pub fn un_serial_close(s: *mut UnSerial, port: u32);
     pub fn un_serial_config(s: *mut UnSerial, port: u32, baud: u32, cfg: u32);
-    pub fn un_serial_write(s: *mut UnSerial, mem: *mut u8, mem_size: usize, port: u32, buf: u32, len: i32) -> i32;
-    pub fn un_serial_read(s: *mut UnSerial, mem: *mut u8, mem_size: usize, port: u32, buf: u32, max: i32) -> i32;
+    pub fn un_serial_write(s: *mut UnSerial, mem: *mut u8, mem_size: usize, port: u32, buf: u64, len: i32) -> i32;
+    pub fn un_serial_read(s: *mut UnSerial, mem: *mut u8, mem_size: usize, port: u32, buf: u64, max: i32) -> i32;
     pub fn un_serial_set_signals(s: *mut UnSerial, port: u32, signals: u32);
     pub fn un_serial_status(s: *mut UnSerial, port: u32) -> u32;
 }
