@@ -287,9 +287,36 @@ int un_kernel_push_stdin(UnKernel* k, const uint8_t* data, size_t len) {
     return rc;
 }
 
+size_t un_kernel_console_pending(UnKernel* k) {
+    if (k == NULL || k->wasi == NULL) return 0;
+    return un_wasi_console_pending(k->wasi);
+}
+
 size_t un_kernel_take_console(UnKernel* k, uint8_t* dst, size_t cap) {
     if (k == NULL || k->wasi == NULL) return 0;
     return un_wasi_take_console_out(k->wasi, dst, cap);
+}
+
+void un_kernel_set_output_cb(UnKernel* k, un_wasi_output_fn cb, void* ctx) {
+    if (k == NULL || k->wasi == NULL) return;
+    un_wasi_set_output_cb(k->wasi, cb, ctx);
+}
+
+int un_kernel_push_console_out(UnKernel* k, const uint8_t* data, size_t len) {
+    if (k == NULL || k->wasi == NULL) return -1;
+    return un_wasi_push_console_out(k->wasi, data, len);
+}
+
+void un_kernel_wait_current(UnKernel* k, UnWaitRecord* out) {
+    un_wait_current(k ? k->wait : NULL, out);
+}
+
+int un_kernel_wait_watch(UnKernel* k, uint64_t id) {
+    return un_wait_watch(k ? k->wait : NULL, id);
+}
+
+int un_kernel_wait_watched(UnKernel* k, uint64_t id, UnWaitRecord* out) {
+    return un_wait_watched(k ? k->wait : NULL, id, out);
 }
 
 void un_kernel_set_console_size(UnKernel* k, uint32_t cols, uint32_t rows) {

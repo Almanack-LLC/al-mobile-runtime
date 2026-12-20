@@ -22,6 +22,8 @@
 #include <stdint.h>
 
 #include "un_boot_assets.h"
+#include "un_wait.h"
+#include "un_wasi.h"
 
 typedef struct UnKernel UnKernel;
 
@@ -92,11 +94,19 @@ int un_kernel_boot(UnKernel* k, UnKernelResult* result);
 
 /* Thread-safe host I/O. */
 int un_kernel_push_stdin(UnKernel* k, const uint8_t* data, size_t len);
+size_t un_kernel_console_pending(UnKernel* k);
 size_t un_kernel_take_console(UnKernel* k, uint8_t* dst, size_t cap);
+void un_kernel_set_output_cb(UnKernel* k, un_wasi_output_fn cb, void* ctx);
+int un_kernel_push_console_out(UnKernel* k, const uint8_t* data, size_t len);
 void un_kernel_set_console_size(UnKernel* k, uint32_t cols, uint32_t rows);
 /* Asks the guest to stop; it ends with UN_HOST_STOP at its next safe point
  * (poll_oneoff, sched_yield or wasm_switch_to). */
 void un_kernel_request_end(UnKernel* k);
+
+/* Idle-wait diagnostics (thread-safe; forwards to un_wait_*). */
+void un_kernel_wait_current(UnKernel* k, UnWaitRecord* out);
+int un_kernel_wait_watch(UnKernel* k, uint64_t id);
+int un_kernel_wait_watched(UnKernel* k, uint64_t id, UnWaitRecord* out);
 
 /* Raises IRQ bits from any thread: folded into the guest's wasm_host_irqs
  * word by the kernel thread at its next guest re-entry; dropped once the

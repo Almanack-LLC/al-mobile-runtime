@@ -145,6 +145,7 @@ fn main() {
         .file(manifest.join("c/un_imports.c"))
         .file(manifest.join("c/un_kernel_test.c"))
         .file(manifest.join("c/un_absent.c"))
+        .file(manifest.join("c/un_app.c"))
         .file(&boot_assets_c);
     host.compile("unkernel_host");
 

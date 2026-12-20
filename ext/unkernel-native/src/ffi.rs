@@ -489,3 +489,79 @@ unsafe extern "C" {
         after: *mut u32,
     ) -> c_int;
 }
+
+// Idle-wait diagnostics (c/un_wait.{h,c}, task 4.5).
+pub const UN_WAKE_NONE: c_int = 0;
+pub const UN_WAKE_DEADLINE: c_int = 1;
+pub const UN_WAKE_HOST_INPUT: c_int = 2;
+pub const UN_WAKE_IO: c_int = 3;
+pub const UN_WAKE_STOP: c_int = 4;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnWaitRecord {
+    pub id: u64,
+    pub deadline_ns: u64,
+    pub started_ns: u64,
+    pub ended_ns: u64,
+    pub cause: c_int,
+}
+
+// C-ABI app API (c/un_app.{h,c}, design D9, task 4.5).
+#[repr(C)]
+pub struct UnApp {
+    _private: [u8; 0],
+}
+
+pub const UN_APP_OK: c_int = 0;
+pub const UN_APP_EIO: c_int = -5;
+pub const UN_APP_EINVAL: c_int = -22;
+pub const UN_APP_EUNSUPPORTED: c_int = -95;
+
+pub const UN_APP_EV_NONE: c_int = 0;
+pub const UN_APP_EV_CONSOLE: c_int = 1;
+pub const UN_APP_EV_EXIT: c_int = 2;
+
+#[repr(C)]
+pub struct UnAppConfig {
+    pub kernel: UnKernelConfig,
+    pub jit: c_int,
+    pub on_end: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub on_end_ctx: *mut c_void,
+}
+
+#[repr(C)]
+pub struct UnAppEvent {
+    pub type_: c_int,
+    pub len: usize,
+    pub exit: UnKernelResult,
+    pub status: c_int,
+}
+
+unsafe extern "C" {
+    pub fn un_app_boot(cfg: *const UnAppConfig, err: *mut c_char, err_len: usize) -> *mut UnApp;
+    pub fn un_app_write(a: *mut UnApp, data: *const u8, len: usize) -> c_int;
+    pub fn un_app_resize(a: *mut UnApp, cols: u32, rows: u32) -> c_int;
+    pub fn un_app_read(
+        a: *mut UnApp,
+        buf: *mut u8,
+        cap: usize,
+        timeout_ms: c_int,
+        ev: *mut UnAppEvent,
+    ) -> c_int;
+    pub fn un_app_ended(a: *mut UnApp, result: *mut UnKernelResult) -> c_int;
+    pub fn un_app_stop(a: *mut UnApp);
+    pub fn un_app_set_jit(a: *mut UnApp, on: c_int) -> c_int;
+    pub fn un_app_free(a: *mut UnApp);
+
+    pub fn un_app_wait_current(a: *mut UnApp, out: *mut UnWaitRecord);
+    pub fn un_app_wait_watch(a: *mut UnApp, id: u64) -> c_int;
+    pub fn un_app_wait_watched(a: *mut UnApp, id: u64, out: *mut UnWaitRecord) -> c_int;
+
+    pub fn un_app_test_set_wait_hook(
+        a: *mut UnApp,
+        hook: Option<unsafe extern "C" fn(*mut c_void)>,
+        ctx: *mut c_void,
+    );
+    pub fn un_app_test_push_console(a: *mut UnApp, data: *const u8, len: usize) -> c_int;
+}

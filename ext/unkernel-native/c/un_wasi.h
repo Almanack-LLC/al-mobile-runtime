@@ -41,6 +41,7 @@ enum {
 };
 
 typedef struct UnWasi UnWasi;
+typedef void (*un_wasi_output_fn)(void* ctx);
 
 /* ---- WASI + console --------------------------------------------------- */
 
@@ -49,6 +50,10 @@ typedef struct UnWasi UnWasi;
  * non-NULL, stdin pushes and reads keep `un_wait_set_stdin_queued` in sync. */
 UnWasi* un_wasi_new(const char* cmdline, UnWaitState* wait);
 void un_wasi_free(UnWasi* w);
+
+/* Optional callback invoked after console stdout bytes are queued, with
+ * `w->mu` released (preserving lock order app->mu -> wasi->mu). */
+void un_wasi_set_output_cb(UnWasi* w, un_wasi_output_fn cb, void* ctx);
 
 /* Registers a read-only file in preopened dir "/" (fd 3), e.g. "initrd".
  * Must be called before boot (single-threaded setup). Borrows `data` (caller
@@ -59,7 +64,11 @@ int un_wasi_add_file(UnWasi* w, const char* name, const uint8_t* data, size_t le
 /* Host-side console I/O (thread-safe). */
 int un_wasi_push_stdin(UnWasi* w, const uint8_t* data, size_t len);
 size_t un_wasi_stdin_queued(UnWasi* w);
+size_t un_wasi_console_pending(UnWasi* w);
 size_t un_wasi_take_console_out(UnWasi* w, uint8_t* dst, size_t cap);
+/* Test/host helper: pushes bytes into the console output queue and fires the
+ * output callback with `w->mu` released, just like fd_write(1). */
+int un_wasi_push_console_out(UnWasi* w, const uint8_t* data, size_t len);
 size_t un_wasi_stderr_copy(UnWasi* w, char* dst, size_t cap);
 void un_wasi_set_console_size(UnWasi* w, uint32_t cols, uint32_t rows);
 uint32_t un_wasi_console_size(UnWasi* w);
