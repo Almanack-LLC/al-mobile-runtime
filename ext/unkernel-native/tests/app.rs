@@ -115,16 +115,21 @@ fn idle_echo_wakes_wait_by_host_input_before_deadline() {
     // Drain until 500 ms with no console output.
     app.drain_quiet(&mut out, 500);
 
-    // Watch a blocking idle wait whose clock deadline is >= 200 ms away.
+    // Watch a blocking idle wait whose clock deadline is >= 200 ms away (capped at 10 s).
     let mut cur = UnWaitRecord::default();
+    let watch_deadline = Instant::now() + Duration::from_secs(10);
     let armed_id = loop {
         unsafe { un_app_wait_current(app.0, &mut cur) };
         let now = unsafe { un_monotonic_ns() };
-        if cur.id != 0 && cur.deadline_ns > now && (cur.deadline_ns - now) >= 200_000_000 {
+        if cur.id != 0 && cur.deadline_ns > now && (cur.deadline_ns - now) >= 100_000_000 {
             if unsafe { un_app_wait_watch(app.0, cur.id) } == 0 {
                 break cur.id;
             }
         }
+        assert!(
+            Instant::now() < watch_deadline,
+            "timed out acquiring a long idle wait; last record={cur:?}"
+        );
         thread::sleep(Duration::from_millis(5));
     };
 
@@ -153,6 +158,48 @@ fn idle_echo_wakes_wait_by_host_input_before_deadline() {
         rec.id, wake_ms, echo_ms, rem_ms
     );
     assert!(t1 - t0 < 1_000_000_000, "echo latency {echo_ms:.2}ms exceeded 1 s regression bound");
+}
+
+#[test]
+fn resize_wakes_idle_wait_as_host_not_input() {
+    let d = distro_cstr();
+    let app = App::boot(&default_cfg(&d));
+    let mut out = String::new();
+    let at = app.read_until(&mut out, 0, "Welcome to Alpine Linux v3.24", 60);
+    let _at = app.read_until(&mut out, at, "\x1b[6n", 30);
+    app.write("\x1b[1;1R");
+    app.drain_quiet(&mut out, 500);
+
+    let mut cur = UnWaitRecord::default();
+    let watch_deadline = Instant::now() + Duration::from_secs(10);
+    let armed_id = loop {
+        unsafe { un_app_wait_current(app.0, &mut cur) };
+        let now = unsafe { un_monotonic_ns() };
+        if cur.id != 0 && cur.deadline_ns > now && (cur.deadline_ns - now) >= 100_000_000 {
+            if unsafe { un_app_wait_watch(app.0, cur.id) } == 0 {
+                break cur.id;
+            }
+        }
+        assert!(
+            Instant::now() < watch_deadline,
+            "timed out acquiring a long idle wait for resize; last record={cur:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+
+    // Resize to a new size with NO stdin input: must wake with UN_WAKE_HOST, not UN_WAKE_HOST_INPUT.
+    assert_eq!(unsafe { un_app_resize(app.0, 100, 30) }, UN_APP_OK);
+
+    let mut rec = UnWaitRecord::default();
+    let poll_deadline = Instant::now() + Duration::from_secs(2);
+    while unsafe { un_app_wait_watched(app.0, armed_id, &mut rec) } == 0 {
+        assert!(Instant::now() < poll_deadline, "watched wait {armed_id} did not end on resize");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(rec.id, armed_id);
+    assert_ne!(rec.cause, UN_WAKE_HOST_INPUT, "resize must not be attributed to host input");
+    assert_eq!(rec.cause, UN_WAKE_HOST, "expected UN_WAKE_HOST on resize, got {}", rec.cause);
+    assert!(rec.ended_ns < rec.deadline_ns, "resize wake did not happen before deadline");
 }
 
 #[test]

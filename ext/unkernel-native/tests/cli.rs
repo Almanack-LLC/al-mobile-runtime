@@ -1,9 +1,11 @@
 //! Task 4.5: `unkernel-native` macOS CLI end-to-end tests.
+//! Every blocking pipe read and child wait is bounded by a deadline so a
+//! regression fails fast instead of hanging CI.
 
 use std::ffi::{c_int, c_void};
 use std::io::{Read, Write};
-use std::os::fd::FromRawFd;
-use std::process::{Command, Stdio};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,20 +13,80 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_unkernel-native")
 }
 
-fn read_until_pipe(reader: &mut impl Read, acc: &mut String, from: usize, needle: &str, secs: u64) -> usize {
+/// Polls `stdout` with the remaining deadline before every `read(2)` so the
+/// test never blocks past `secs`.
+fn read_until_pipe(stdout: &mut ChildStdout, acc: &mut String, from: usize, needle: &str, secs: u64) -> usize {
     let deadline = Instant::now() + Duration::from_secs(secs);
+    let fd = stdout.as_raw_fd();
     let mut buf = [0u8; 4096];
     loop {
         if let Some(i) = acc[from.min(acc.len())..].find(needle) {
             return from + i + needle.len();
         }
-        assert!(Instant::now() < deadline, "timeout waiting for {needle:?}; stdout:\n{acc}");
-        let n = reader.read(&mut buf).unwrap();
+        let now = Instant::now();
+        assert!(now < deadline, "timeout waiting for {needle:?}; stdout:\n{acc}");
+        let rem_ms = (deadline - now).as_millis().min(c_int::MAX as u128) as c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let prc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if prc < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::EINTR {
+                continue;
+            }
+            panic!("poll failed: {err}");
+        }
+        if prc == 0 {
+            panic!("timeout waiting for {needle:?}; stdout:\n{acc}");
+        }
+        let n = stdout.read(&mut buf).unwrap();
         if n == 0 {
             panic!("EOF before {needle:?}; stdout:\n{acc}");
         }
         acc.push_str(&String::from_utf8_lossy(&buf[..n]));
     }
+}
+
+/// Waits for `child` up to `limit`; on timeout kills and reaps it, then panics.
+fn wait_with_deadline(child: &mut Child, limit: Duration, label: &str) -> ExitStatus {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            return st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{label}: child did not exit within {limit:?} (killed)");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Drains piped stdout/stderr on helper threads while bounding `child` exit
+/// with `wait_with_deadline`.
+fn wait_with_output_deadline(mut child: Child, limit: Duration, label: &str) -> (ExitStatus, String, String) {
+    let out_handle = child.stdout.take().map(|mut s| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+    let err_handle = child.stderr.take().map(|mut s| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+    let status = wait_with_deadline(&mut child, limit, label);
+    let stdout = out_handle.map_or_else(String::new, |h| h.join().unwrap_or_default());
+    let stderr = err_handle.map_or_else(String::new, |h| h.join().unwrap_or_default());
+    (status, stdout, stderr)
 }
 
 fn make_filled_pipe() -> (c_int, c_int) {
@@ -58,6 +120,7 @@ fn piped_acceptance_recipe_dsr_uname_and_poweroff() {
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
     let mut out = String::new();
 
     let at = read_until_pipe(&mut stdout, &mut out, 0, "Welcome to Alpine Linux", 60);
@@ -70,11 +133,19 @@ fn piped_acceptance_recipe_dsr_uname_and_poweroff() {
     stdin.write_all(b"poweroff\n").unwrap();
     stdin.flush().unwrap();
 
-    let mut rest = String::new();
-    let _ = stdout.read_to_string(&mut rest);
-    let mut err = String::new();
-    let _ = child.stderr.take().unwrap().read_to_string(&mut err);
-    let status = child.wait().unwrap();
+    // Drain remaining stdout/stderr on helper threads so wait_with_deadline cannot block.
+    let out_t = thread::spawn(move || {
+        let mut rest = Vec::new();
+        let _ = stdout.read_to_end(&mut rest);
+    });
+    let err_t = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let status = wait_with_deadline(&mut child, Duration::from_secs(15), "piped acceptance poweroff");
+    let _ = out_t.join();
+    let err = err_t.join().unwrap_or_default();
 
     assert_eq!(status.code(), Some(0), "stderr:\n{err}");
     assert!(err.contains("[host] kernel exited:"), "missing final line; stderr:\n{err}");
@@ -82,7 +153,7 @@ fn piped_acceptance_recipe_dsr_uname_and_poweroff() {
 
 #[test]
 fn scripted_mode_runs_pauses_in_order_and_beats_tty() {
-    let output = Command::new(bin())
+    let child = Command::new(bin())
         .args([
             "--timeout",
             "15",
@@ -91,11 +162,13 @@ fn scripted_mode_runs_pauses_in_order_and_beats_tty() {
             "--input",
             "\x1b[1;1R{0.3}echo STEP1\\n{0.3}echo STEP2\\n{0.3}poweroff\\n",
         ])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(0), "stderr:\n{stderr}\nstdout:\n{stdout}");
+    let (status, stdout, stderr) = wait_with_output_deadline(child, Duration::from_secs(20), "scripted pauses");
+    assert_eq!(status.code(), Some(0), "stderr:\n{stderr}\nstdout:\n{stdout}");
     let p1 = stdout.find("STEP1").expect("STEP1 missing");
     let p2 = stdout.find("STEP2").expect("STEP2 missing");
     assert!(p1 < p2, "STEP1 must appear before STEP2");
@@ -121,11 +194,9 @@ fn scripted_mode_runs_pauses_in_order_and_beats_tty() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let (status, stdout, stderr) = wait_with_output_deadline(child, Duration::from_secs(20), "scripted beats pty");
     unsafe { libc::close(master) };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(0), "stderr:\n{stderr}");
+    assert_eq!(status.code(), Some(0), "stderr:\n{stderr}");
     assert!(stdout.contains("FROM-SCRIPT"), "stdout:\n{stdout}");
 }
 
@@ -140,9 +211,10 @@ fn timeout_with_stdin_left_open_exits_124() {
         .spawn()
         .unwrap();
     let _keep_stdin_open = child.stdin.take().unwrap();
-    let out = child.wait_with_output().unwrap();
+    let (status, _stdout, stderr) =
+        wait_with_output_deadline(child, Duration::from_millis(4500), "timeout with open stdin");
     let elapsed = t0.elapsed();
-    assert_eq!(out.status.code(), Some(124), "stderr:\n{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(status.code(), Some(124), "stderr:\n{stderr}");
     assert!(elapsed < Duration::from_millis(4500), "took too long: {elapsed:?}");
 }
 
@@ -163,7 +235,7 @@ fn timeout_with_stalled_stdout_and_genuinely_stalled_stderr_exits_124() {
         .spawn()
         .unwrap();
     let _stalled_stdout = child.stdout.take().unwrap();
-    let status = child.wait().unwrap();
+    let status = wait_with_deadline(&mut child, Duration::from_secs(6), "timeout stalled stdout");
     let elapsed = t0.elapsed();
     assert_eq!(status.code(), Some(124));
     assert!(elapsed < Duration::from_secs(6), "stalled stdout took {elapsed:?}");
@@ -184,7 +256,7 @@ fn timeout_with_stalled_stdout_and_genuinely_stalled_stderr_exits_124() {
         .spawn()
         .unwrap();
     let _stalled_stdout2 = child2.stdout.take().unwrap();
-    let status2 = child2.wait().unwrap();
+    let status2 = wait_with_deadline(&mut child2, Duration::from_millis(5500), "timeout stalled stdout+stderr");
     let elapsed2 = t1.elapsed();
     unsafe { libc::close(err_rd) };
     assert_eq!(status2.code(), Some(124));
@@ -222,7 +294,11 @@ fn terminal_restored_under_sigterm_and_ctrl_bracket_on_pty() {
             if (cur.c_lflag & libc::ICANON) == 0 {
                 break;
             }
-            assert!(Instant::now() < raw_deadline, "raw mode never took effect ({mode})");
+            if Instant::now() >= raw_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("raw mode never took effect ({mode})");
+            }
             thread::sleep(Duration::from_millis(10));
         }
 
@@ -233,7 +309,7 @@ fn terminal_restored_under_sigterm_and_ctrl_bracket_on_pty() {
             assert_eq!(unsafe { libc::write(master, (&ctrl_rb as *const u8).cast::<c_void>(), 1) }, 1);
         }
 
-        let status = child.wait().unwrap();
+        let status = wait_with_deadline(&mut child, Duration::from_secs(10), mode);
         assert_eq!(status.code(), Some(0), "mode={mode}");
 
         let mut after: libc::termios = unsafe { std::mem::zeroed() };
@@ -273,7 +349,7 @@ fn stalled_stdout_when_guest_exits_finishes_with_status_0() {
         .spawn()
         .unwrap();
     let mut stalled_stdout = child.stdout.take().unwrap();
-    let status = child.wait().unwrap();
+    let status = wait_with_deadline(&mut child, Duration::from_secs(10), "stalled stdout guest exit");
     let elapsed = t0.elapsed();
     // Drain after exit.
     let mut sink = Vec::new();
@@ -298,45 +374,75 @@ fn closed_stdout_early_ignores_sigpipe_and_exits_0() {
         .unwrap();
     // Close our end of stdout immediately.
     drop(child.stdout.take().unwrap());
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(0), "stderr:\n{}", String::from_utf8_lossy(&out.stderr));
+    let (status, _stdout, stderr) =
+        wait_with_output_deadline(child, Duration::from_secs(20), "closed stdout early");
+    assert_eq!(status.code(), Some(0), "stderr:\n{stderr}");
 }
 
 #[test]
 fn usage_errors_and_bad_boot_configs_exit_1() {
+    let run = |args: &[&str]| {
+        let child = Command::new(bin())
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_with_output_deadline(child, Duration::from_secs(10), "usage error")
+    };
+
     // Unsupported option.
-    let out = Command::new(bin()).args(["--net-wisp", "ws://127.0.0.1"]).output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("not supported by unkernel-native (N1)"));
+    let (st, _, err) = run(&["--net-wisp", "ws://127.0.0.1"]);
+    assert_eq!(st.code(), Some(1));
+    assert!(err.contains("not supported by unkernel-native (N1)"));
 
     // --mem 11 fails initrd placement.
-    let out = Command::new(bin()).args(["--mem", "11"]).output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("not enough memory for the"));
+    let (st, _, err) = run(&["--mem", "11"]);
+    assert_eq!(st.code(), Some(1));
+    assert!(err.contains("not enough memory for the"));
 
     // Missing --distro FILE.
-    let out = Command::new(bin()).args(["--distro", "/nonexistent/alpine.erofs"]).output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--distro: no file"));
+    let (st, _, err) = run(&["--distro", "/nonexistent/alpine.erofs"]);
+    assert_eq!(st.code(), Some(1));
+    assert!(err.contains("--distro: no file"));
 
     // Invalid digits-and-dots pause token in --input exits 1.
-    let out = Command::new(bin()).args(["--input", "{1.2.3}uname -a\\n"]).output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid pause"));
+    let (st, _, err) = run(&["--input", "{1.2.3}uname -a\\n"]);
+    assert_eq!(st.code(), Some(1));
+    assert!(err.contains("invalid pause"));
+
+    // Oversized finite --timeout exits 1 without panicking.
+    let (st, _, err) = run(&["--timeout", "1e30"]);
+    assert_eq!(st.code(), Some(1));
+    assert!(err.contains("out of range") || err.contains("clock range"), "stderr:\n{err}");
+
+    // Oversized digits-only pause token exits 1 without panicking.
+    let huge_digits = format!("{{{}}}uname -a\\n", "9".repeat(400));
+    let (st, _, err) = run(&["--input", &huge_digits]);
+    assert_eq!(st.code(), Some(1));
+    assert!(err.contains("invalid pause") || err.contains("out of range"), "stderr:\n{err}");
+
+    // Two large finite pauses whose sum overflows exits 1 without panicking.
+    let (st, _, err) = run(&["--input", "{10000000000000000000}{10000000000000000000}uname -a\\n"]);
+    assert_eq!(st.code(), Some(1));
+    assert!(err.contains("overflow") || err.contains("clock range") || err.contains("out of range"), "stderr:\n{err}");
 }
 
 #[test]
 fn initrd_none_with_distro_alpine_uses_js_ro_cmdline() {
-    let out = Command::new(bin())
+    let child = Command::new(bin())
         .args(["--initrd", "none", "--distro", "alpine", "--timeout", "2"])
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let (status, stdout, stderr) =
+        wait_with_output_deadline(child, Duration::from_secs(6), "initrd none distro alpine");
     assert!(
         stdout.contains("root=/dev/wda ro"),
         "expected root=/dev/wda ro in kernel log; code={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-        out.status.code()
+        status.code()
     );
 }

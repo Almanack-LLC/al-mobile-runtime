@@ -92,8 +92,10 @@ void un_app_wait_current(UnApp* a, UnWaitRecord* out);
 int un_app_wait_watch(UnApp* a, uint64_t id);
 int un_app_wait_watched(UnApp* a, uint64_t id, UnWaitRecord* out);
 
+#ifdef UN_APP_TEST_HOOKS
 /* Test-only hooks for the wait-boundary race regression test (tests/app.rs). */
 void un_app_test_set_wait_hook(UnApp* a, void (*hook)(void* ctx), void* ctx);
 int un_app_test_push_console(UnApp* a, const uint8_t* data, size_t len);
+#endif
 
 #endif

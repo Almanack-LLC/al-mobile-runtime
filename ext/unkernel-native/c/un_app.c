@@ -23,10 +23,12 @@ struct UnApp {
     UnKernelResult result;
     void (*on_end)(void* ctx);
     void* on_end_ctx;
+#ifdef UN_APP_TEST_HOOKS
     /* One-shot test hook run inside un_app_read after the predicate check
      * and before waiting, while a->mu is held. */
     void (*wait_hook)(void* ctx);
     void* wait_hook_ctx;
+#endif
 };
 
 static void errf(char* err, size_t n, const char* fmt, ...) {
@@ -232,6 +234,7 @@ int un_app_read(UnApp* a, uint8_t* buf, size_t cap, int timeout_ms, UnAppEvent* 
             rem_ns = deadline - now;
         }
 
+#ifdef UN_APP_TEST_HOOKS
         if (a->wait_hook != NULL) {
             void (*h)(void*) = a->wait_hook;
             void* hctx = a->wait_hook_ctx;
@@ -239,6 +242,7 @@ int un_app_read(UnApp* a, uint8_t* buf, size_t cap, int timeout_ms, UnAppEvent* 
             a->wait_hook_ctx = NULL;
             h(hctx);
         }
+#endif
 
         if (timeout_ms < 0) {
             pthread_cond_wait(&a->cv, &a->mu);
@@ -303,6 +307,7 @@ int un_app_wait_watched(UnApp* a, uint64_t id, UnWaitRecord* out) {
     return un_kernel_wait_watched(a ? a->kernel : NULL, id, out);
 }
 
+#ifdef UN_APP_TEST_HOOKS
 void un_app_test_set_wait_hook(UnApp* a, void (*hook)(void* ctx), void* ctx) {
     if (a == NULL) return;
     pthread_mutex_lock(&a->mu);
@@ -315,3 +320,4 @@ int un_app_test_push_console(UnApp* a, const uint8_t* data, size_t len) {
     if (a == NULL) return UN_APP_EINVAL;
     return un_kernel_push_console_out(a->kernel, data, len) == 0 ? UN_APP_OK : UN_APP_EIO;
 }
+#endif

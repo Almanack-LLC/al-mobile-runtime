@@ -66,9 +66,11 @@ int un_wasi_push_stdin(UnWasi* w, const uint8_t* data, size_t len);
 size_t un_wasi_stdin_queued(UnWasi* w);
 size_t un_wasi_console_pending(UnWasi* w);
 size_t un_wasi_take_console_out(UnWasi* w, uint8_t* dst, size_t cap);
-/* Test/host helper: pushes bytes into the console output queue and fires the
+#ifdef UN_APP_TEST_HOOKS
+/* Test-only helper: pushes bytes into the console output queue and fires the
  * output callback with `w->mu` released, just like fd_write(1). */
 int un_wasi_push_console_out(UnWasi* w, const uint8_t* data, size_t len);
+#endif
 size_t un_wasi_stderr_copy(UnWasi* w, char* dst, size_t cap);
 void un_wasi_set_console_size(UnWasi* w, uint32_t cols, uint32_t rows);
 uint32_t un_wasi_console_size(UnWasi* w);

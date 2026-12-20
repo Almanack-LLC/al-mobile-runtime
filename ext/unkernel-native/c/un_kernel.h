@@ -97,7 +97,9 @@ int un_kernel_push_stdin(UnKernel* k, const uint8_t* data, size_t len);
 size_t un_kernel_console_pending(UnKernel* k);
 size_t un_kernel_take_console(UnKernel* k, uint8_t* dst, size_t cap);
 void un_kernel_set_output_cb(UnKernel* k, un_wasi_output_fn cb, void* ctx);
+#ifdef UN_APP_TEST_HOOKS
 int un_kernel_push_console_out(UnKernel* k, const uint8_t* data, size_t len);
+#endif
 void un_kernel_set_console_size(UnKernel* k, uint32_t cols, uint32_t rows);
 /* Asks the guest to stop; it ends with UN_HOST_STOP at its next safe point
  * (poll_oneoff, sched_yield or wasm_switch_to). */

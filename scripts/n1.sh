@@ -16,7 +16,7 @@ case "${1:-}" in
     "$ROOT/scripts/fetch-distro.sh" # the block tests read the pinned image (task 4.2)
     ;;
   test)
-    cargo test --release --manifest-path "$crate" -- --test-threads=1
+    cargo test --release --features test-hooks --manifest-path "$crate" -- --test-threads=1
     ;;
   audit)
     "$ROOT/scripts/audit-exec.sh"

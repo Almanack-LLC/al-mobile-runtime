@@ -57,6 +57,7 @@ typedef enum {
     UN_WAKE_HOST_INPUT = 2,
     UN_WAKE_IO = 3,
     UN_WAKE_STOP = 4,
+    UN_WAKE_HOST = 5,
 } UnWakeCause;
 
 typedef struct UnWaitRecord {
@@ -83,6 +84,7 @@ void un_wait_set_drain_cb(UnWaitState* st, un_drain_fn cb, void* ctx);
 /* Thread-safe notifications from I/O or app threads. */
 void un_wait_post_io(UnWaitState* st);
 void un_wait_post_wakeup(UnWaitState* st);
+void un_wait_post_input(UnWaitState* st);
 void un_wait_set_stdin_queued(UnWaitState* st, size_t bytes);
 /* Requests that the guest end with `reason` (e.g. host stop or trap
  * elsewhere): wakes any blocked poll_oneoff and transfers to root without

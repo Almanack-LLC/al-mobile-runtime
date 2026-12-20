@@ -496,6 +496,7 @@ pub const UN_WAKE_DEADLINE: c_int = 1;
 pub const UN_WAKE_HOST_INPUT: c_int = 2;
 pub const UN_WAKE_IO: c_int = 3;
 pub const UN_WAKE_STOP: c_int = 4;
+pub const UN_WAKE_HOST: c_int = 5;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -557,7 +558,10 @@ unsafe extern "C" {
     pub fn un_app_wait_current(a: *mut UnApp, out: *mut UnWaitRecord);
     pub fn un_app_wait_watch(a: *mut UnApp, id: u64) -> c_int;
     pub fn un_app_wait_watched(a: *mut UnApp, id: u64, out: *mut UnWaitRecord) -> c_int;
+}
 
+#[cfg(feature = "test-hooks")]
+unsafe extern "C" {
     pub fn un_app_test_set_wait_hook(
         a: *mut UnApp,
         hook: Option<unsafe extern "C" fn(*mut c_void)>,

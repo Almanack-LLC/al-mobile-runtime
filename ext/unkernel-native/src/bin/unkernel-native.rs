@@ -190,7 +190,8 @@ fn parse_input_script(raw: &str, delay_secs: f64) -> Result<Vec<ScheduledInput>,
     }
 
     let mut steps = Vec::new();
-    let mut at = Duration::from_secs_f64(delay_secs);
+    let mut at = Duration::try_from_secs_f64(delay_secs)
+        .map_err(|_| "--input-delay: duration out of range".to_string())?;
     let mut cur = expanded.as_str();
     while !cur.is_empty() {
         if let Some(open) = cur.find('{') {
@@ -225,7 +226,11 @@ fn parse_input_script(raw: &str, delay_secs: f64) -> Result<Vec<ScheduledInput>,
                         .ok()
                         .filter(|s| s.is_finite() && *s >= 0.0)
                         .ok_or_else(|| format!("--input: invalid pause {{{tok}}}"))?;
-                    at += Duration::from_secs_f64(secs);
+                    let pause = Duration::try_from_secs_f64(secs)
+                        .map_err(|_| format!("--input: pause {{{tok}}} out of range"))?;
+                    at = at
+                        .checked_add(pause)
+                        .ok_or_else(|| format!("--input: accumulated pause overflow at {{{tok}}}"))?;
                 } else {
                     steps.push(ScheduledInput {
                         at,
@@ -316,7 +321,9 @@ fn parse_args() -> Result<Option<CliOpts>, String> {
                 if !secs.is_finite() || secs <= 0.0 {
                     return Err("--timeout must be a positive number".into());
                 }
-                timeout = Some(Duration::from_secs_f64(secs));
+                let d = Duration::try_from_secs_f64(secs)
+                    .map_err(|_| format!("--timeout: duration {v:?} out of range"))?;
+                timeout = Some(d);
             }
             "--input" => {
                 input_raw = Some(next(&mut i, "--input")?);
@@ -339,6 +346,27 @@ fn parse_args() -> Result<Option<CliOpts>, String> {
         Some(raw) => Some(parse_input_script(&raw, input_delay)?),
         None => None,
     };
+
+    // Validate all timer deadlines against Instant::checked_add (including the
+    // +2 s shutdown grace window for --timeout) so oversized finite values exit
+    // 1 as usage errors rather than panicking after boot.
+    let now = Instant::now();
+    if let Some(d) = timeout {
+        if now
+            .checked_add(d)
+            .and_then(|t| t.checked_add(Duration::from_secs(2)))
+            .is_none()
+        {
+            return Err("--timeout: duration exceeds supported clock range".into());
+        }
+    }
+    if let Some(ref steps) = input {
+        for s in steps {
+            if now.checked_add(s.at).is_none() {
+                return Err("--input: accumulated pause exceeds supported clock range".into());
+            }
+        }
+    }
 
     Ok(Some(CliOpts {
         distro,
@@ -729,8 +757,31 @@ fn main() {
     });
 
     let boot_start = Instant::now();
-    let timeout_at = opts.timeout.map(|d| boot_start + d);
-    let mut script_steps: VecDeque<ScheduledInput> = opts.input.unwrap_or_default().into();
+    let timeout_at = match opts.timeout {
+        Some(d) => match boot_start
+            .checked_add(d)
+            .and_then(|t| t.checked_add(Duration::from_secs(2)).map(|_| t))
+        {
+            Some(t) => Some(t),
+            None => {
+                eprintln!("[host] --timeout: duration exceeds supported clock range");
+                unsafe { un_app_free(app) };
+                process::exit(1);
+            }
+        },
+        None => None,
+    };
+    let mut script_steps: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+    for step in opts.input.unwrap_or_default() {
+        match boot_start.checked_add(step.at) {
+            Some(at) => script_steps.push_back((at, step.bytes)),
+            None => {
+                eprintln!("[host] --input: accumulated pause exceeds supported clock range");
+                unsafe { un_app_free(app) };
+                process::exit(1);
+            }
+        }
+    }
 
     // Controller main loop: decides the single end event and latches status.
     enum EndWin {
@@ -745,12 +796,12 @@ fn main() {
     let (win, latched_status, deadline, final_line_override) = loop {
         let now = Instant::now();
         // Dispatch any due scripted input steps.
-        while let Some(front) = script_steps.front() {
-            if now >= boot_start + front.at {
-                let step = script_steps.pop_front().unwrap();
-                if !step.bytes.is_empty() {
+        while let Some((step_at, _)) = script_steps.front() {
+            if now >= *step_at {
+                let (_, bytes) = script_steps.pop_front().unwrap();
+                if !bytes.is_empty() {
                     unsafe {
-                        let _ = un_app_write(app, step.bytes.as_ptr(), step.bytes.len());
+                        let _ = un_app_write(app, bytes.as_ptr(), bytes.len());
                     }
                 }
             } else {
@@ -770,11 +821,10 @@ fn main() {
         }
 
         let mut next_wake = timeout_at;
-        if let Some(front) = script_steps.front() {
-            let step_at = boot_start + front.at;
+        if let Some((step_at, _)) = script_steps.front() {
             next_wake = Some(match next_wake {
-                Some(t) => t.min(step_at),
-                None => step_at,
+                Some(t) => t.min(*step_at),
+                None => *step_at,
             });
         }
 

@@ -283,7 +283,10 @@ int un_kernel_push_stdin(UnKernel* k, const uint8_t* data, size_t len) {
     if (k == NULL || k->wasi == NULL) return -1;
     if (len == 0) return 0; /* JS sendInput: nothing for empty input */
     int rc = un_wasi_push_stdin(k->wasi, data, len);
-    if (rc == 0) un_kernel_raise(k, UN_IRQ_CONSOLE);
+    if (rc == 0 && !atomic_load(&k->ended)) {
+        atomic_fetch_or_explicit(&k->irq_pending, UN_IRQ_CONSOLE, memory_order_release);
+        if (k->wait != NULL) un_wait_post_input(k->wait);
+    }
     return rc;
 }
 
@@ -302,10 +305,12 @@ void un_kernel_set_output_cb(UnKernel* k, un_wasi_output_fn cb, void* ctx) {
     un_wasi_set_output_cb(k->wasi, cb, ctx);
 }
 
+#ifdef UN_APP_TEST_HOOKS
 int un_kernel_push_console_out(UnKernel* k, const uint8_t* data, size_t len) {
     if (k == NULL || k->wasi == NULL) return -1;
     return un_wasi_push_console_out(k->wasi, data, len);
 }
+#endif
 
 void un_kernel_wait_current(UnKernel* k, UnWaitRecord* out) {
     un_wait_current(k ? k->wait : NULL, out);

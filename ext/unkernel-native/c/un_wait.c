@@ -19,6 +19,7 @@ struct UnWaitState {
     pthread_cond_t cv;
     uint32_t pending_io;
     uint32_t pending_wakeup;
+    uint32_t pending_input;
     size_t stdin_queued;
     int ending;
     int end_reason;
@@ -158,6 +159,13 @@ void un_wait_post_io(UnWaitState* st) {
 void un_wait_post_wakeup(UnWaitState* st) {
     pthread_mutex_lock(&st->mu);
     st->pending_wakeup++;
+    pthread_cond_signal(&st->cv);
+    pthread_mutex_unlock(&st->mu);
+}
+
+void un_wait_post_input(UnWaitState* st) {
+    pthread_mutex_lock(&st->mu);
+    st->pending_input++;
     pthread_cond_signal(&st->cv);
     pthread_mutex_unlock(&st->mu);
 }
@@ -444,12 +452,16 @@ uint32_t un_poll_oneoff(
             if (evs != stack_evs) free(evs);
             transfer_end(reason, code);
         }
-        if (st->pending_io > 0 || st->pending_wakeup > 0) {
-            UnWakeCause cause = st->pending_wakeup > 0 ? UN_WAKE_HOST_INPUT : UN_WAKE_IO;
+        if (st->pending_input > 0 || st->pending_io > 0 || st->pending_wakeup > 0) {
+            /* Priority when multiple wake sources are pending: INPUT > HOST > IO. */
+            UnWakeCause cause = st->pending_input > 0 ? UN_WAKE_HOST_INPUT
+                              : st->pending_wakeup > 0 ? UN_WAKE_HOST
+                                                       : UN_WAKE_IO;
             st->stats.io_drained += st->pending_io;
-            st->stats.wakeups_drained += st->pending_wakeup;
+            st->stats.wakeups_drained += st->pending_wakeup + st->pending_input;
             st->pending_io = 0;
             st->pending_wakeup = 0;
+            st->pending_input = 0;
             stdin_q = st->stdin_queued;
             finish_wait(st, wid, cause);
             break;
@@ -544,9 +556,10 @@ uint32_t un_sched_yield(UnWaitState* st) {
     }
     st->stats.yields++;
     st->stats.io_drained += st->pending_io;
-    st->stats.wakeups_drained += st->pending_wakeup;
+    st->stats.wakeups_drained += st->pending_wakeup + st->pending_input;
     st->pending_io = 0;
     st->pending_wakeup = 0;
+    st->pending_input = 0;
     un_drain_fn cb = st->drain_cb;
     void* cb_ctx = st->drain_ctx;
     pthread_mutex_unlock(&st->mu);

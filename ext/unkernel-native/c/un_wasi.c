@@ -278,6 +278,7 @@ size_t un_wasi_take_console_out(UnWasi* w, uint8_t* dst, size_t cap) {
     return n;
 }
 
+#ifdef UN_APP_TEST_HOOKS
 int un_wasi_push_console_out(UnWasi* w, const uint8_t* data, size_t len) {
     if (w == NULL || (len > 0 && data == NULL)) return -1;
     pthread_mutex_lock(&w->mu);
@@ -288,6 +289,7 @@ int un_wasi_push_console_out(UnWasi* w, const uint8_t* data, size_t len) {
     if (cb != NULL) cb(ctx);
     return rc;
 }
+#endif
 
 size_t un_wasi_stderr_copy(UnWasi* w, char* dst, size_t cap) {
     if (w == NULL || dst == NULL || cap == 0) return 0;
@@ -415,7 +417,10 @@ uint32_t un_wasi_fd_write(
         if (len == 0) continue;
         if (fd == 1) {
             if (bq_push(&w->console_out, mem + p, len) != 0) {
+                un_wasi_output_fn cb = total > 0 ? w->out_cb : NULL;
+                void* ctx = w->out_ctx;
                 pthread_mutex_unlock(&w->mu);
+                if (cb != NULL) cb(ctx);
                 if (list != stack_iovs) free(list);
                 return UN_WASI_EINVAL;
             }

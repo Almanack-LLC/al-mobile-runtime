@@ -10,6 +10,14 @@ description = "N1: the unkernel kernel translated to C with w2c2, hosted nativel
 [lib]
 path = "src/lib.rs"
 
+[features]
+default = []
+test-hooks = []
+
+[[test]]
+name = "app"
+required-features = ["test-hooks"]
+
 [build-dependencies]
 cc = { version = "1.2", features = ["parallel"] }
 sha2 = "0.10"
