@@ -153,6 +153,7 @@ fn only_erofs_or_ext4_images_are_distro_disks() {
     ext4[1080..1082].copy_from_slice(&0xEF53u16.to_le_bytes());
     assert_eq!(b.distro(&tmp("ext4.img", &ext4)), 0);
     assert_eq!(b.distro(Path::new("/nonexistent/disk.img")), -1);
+    assert_eq!(b.overlay(&std::env::temp_dir()), -1, "a directory is not a disk");
     for _ in 1..16 {
         assert!(b.distro(&tmp("ext4.img", &ext4)) > 0);
     }

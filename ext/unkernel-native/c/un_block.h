@@ -43,11 +43,13 @@ void un_block_free(UnBlock* b);
 
 /* Adds the distro image at `path` as the next device. It must be an erofs
  * or ext4 image (DistroDisk.open's probe). Returns the device index, or -1
- * (cannot open, not a distro image, or 16 disks already). */
+ * (cannot open, not a regular file, not a distro image, or 16 disks
+ * already). */
 int un_block_add_distro(UnBlock* b, const char* path);
 
 /* Adds `path` as an overlay disk (reads from the file, writes in memory).
- * Returns the device index or -1. */
+ * Returns the device index, or -1 (cannot open, not a regular file, or 16
+ * disks already). */
 int un_block_add_overlay(UnBlock* b, const char* path);
 
 /* The kernel's imports. Guest addresses are 64-bit (memory64). Return

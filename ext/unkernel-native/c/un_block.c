@@ -149,7 +149,7 @@ static int add_disk(UnBlock* b, const char* path, int overlay, int probe) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
         close(fd);
         return -1;
     }
@@ -318,9 +318,13 @@ int32_t un_block_submit(UnBlock* b, uint8_t* mem, size_t mem_size, uint64_t req)
                 if (segs != segs_small) free(segs);
                 return E_IO;
             }
+            if (l > UINT64_MAX - total) {
+                if (segs != segs_small) free(segs);
+                return E_IO;
+            }
             segs[i].p = mem + a;
             segs[i].len = l;
-            total += l; /* each l <= mem_size, nseg < 2^32: no overflow */
+            total += l;
         }
     }
 
