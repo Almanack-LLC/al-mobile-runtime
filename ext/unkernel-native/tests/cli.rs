@@ -318,6 +318,11 @@ fn usage_errors_and_bad_boot_configs_exit_1() {
     let out = Command::new(bin()).args(["--distro", "/nonexistent/alpine.erofs"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--distro: no file"));
+
+    // Invalid digits-and-dots pause token in --input exits 1.
+    let out = Command::new(bin()).args(["--input", "{1.2.3}uname -a\\n"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid pause"));
 }
 
 #[test]

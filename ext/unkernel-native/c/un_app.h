@@ -64,10 +64,10 @@ typedef struct UnAppEvent {
     int status;          /* EXIT: JS CLI process status (0..255) */
 } UnAppEvent;
 
-/* Waits up to timeout_ms (-1: forever) for console bytes or the end. Console
- * bytes come before EXIT. With cap == 0, peeks without consuming (reports
- * CONSOLE with queued count if output is pending, else EXIT/NONE).
- * Returns UN_APP_OK or UN_APP_EINVAL. */
+/* Waits up to timeout_ms (< 0: forever, 0: non-blocking) for console bytes or
+ * the end. Console bytes come before EXIT. With cap == 0, peeks without
+ * consuming (reports CONSOLE with queued count if output is pending, else
+ * EXIT/NONE). Returns UN_APP_OK or UN_APP_EINVAL. */
 int un_app_read(UnApp* a, uint8_t* buf, size_t cap, int timeout_ms, UnAppEvent* ev);
 
 /* The end, independent of queued output: 1 with *result filled once the guest

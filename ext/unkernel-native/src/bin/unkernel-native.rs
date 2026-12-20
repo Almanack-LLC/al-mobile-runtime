@@ -217,13 +217,16 @@ fn parse_input_script(raw: &str, delay_secs: f64) -> Result<Vec<ScheduledInput>,
                 if is_unsupported_tok {
                     return Err(format!("--input token {{{tok}}} is not supported by unkernel-native (N1)"));
                 }
-                if let Ok(secs) = tok.parse::<f64>() {
-                    if !secs.is_finite() || secs < 0.0 {
-                        return Err(format!("--input: invalid pause {{{tok}}}"));
-                    }
+                // Match cli.mjs:716: only [\d.]+ tokens are pauses; any other
+                // `{...}` (e.g. {1e3}, {-1}, {foo}) is literal text.
+                if !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                    let secs = tok
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|s| s.is_finite() && *s >= 0.0)
+                        .ok_or_else(|| format!("--input: invalid pause {{{tok}}}"))?;
                     at += Duration::from_secs_f64(secs);
                 } else {
-                    // Literal braces that are not a recognized token.
                     steps.push(ScheduledInput {
                         at,
                         bytes: format!("{{{tok}}}").into_bytes(),
