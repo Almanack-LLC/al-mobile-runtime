@@ -275,3 +275,20 @@ unsafe extern "C" {
     pub fn un_serial_set_signals(s: *mut UnSerial, port: u32, signals: u32);
     pub fn un_serial_status(s: *mut UnSerial, port: u32) -> u32;
 }
+
+// Block devices (c/un_block.{h,c}, task 4.2).
+#[repr(C)]
+pub struct UnBlock {
+    _private: [u8; 0],
+}
+
+unsafe extern "C" {
+    pub fn un_block_new() -> *mut UnBlock;
+    pub fn un_block_free(b: *mut UnBlock);
+    pub fn un_block_add_distro(b: *mut UnBlock, path: *const c_char) -> c_int;
+    pub fn un_block_add_overlay(b: *mut UnBlock, path: *const c_char) -> c_int;
+    pub fn un_block_info(b: *mut UnBlock, mem: *mut u8, mem_size: usize, dev: u32, info: u64) -> i32;
+    pub fn un_block_submit(b: *mut UnBlock, mem: *mut u8, mem_size: usize, req: u64) -> i32;
+    pub fn un_block_reap(b: *mut UnBlock) -> u64;
+    pub fn un_block_overlay_blocks(b: *const UnBlock, dev: u32) -> usize;
+}

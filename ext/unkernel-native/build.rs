@@ -138,6 +138,7 @@ fn main() {
         .file(manifest.join("c/un_wasi.c"))
         .file(manifest.join("c/un_serial.c"))
         .file(manifest.join("c/un_boot_assets.c"))
+        .file(manifest.join("c/un_block.c"))
         .file(&boot_assets_c)
         .file(&imports_c);
     host.compile("unkernel_host");
