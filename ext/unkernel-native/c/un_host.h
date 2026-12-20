@@ -19,6 +19,7 @@ enum {
     UN_GUEST_FATAL = 102,               /* host-detected guest failure; see un_guest_message */
     UN_PROC_EXIT = 103,                 /* proc_exit; code from un_last_exit_code */
     UN_HOST_PANIC = 104,                /* a Rust import panicked (design D2) */
+    UN_HOST_STOP = 105,                 /* the app asked the guest to stop (un_kernel_request_end) */
 };
 
 /* The Rust boundary (design D2). Every import is a C function; when it
@@ -72,5 +73,15 @@ void* un_platform_map(size_t size);
 int un_platform_guard(void* addr, size_t size);
 void un_platform_unmap(void* addr, size_t size);
 size_t un_platform_page_size(void);
+
+/* Linear memories (un_smoke.c), mapped with un_platform_map: never
+ * executable, zero-filled lazily by the OS. */
+wasmMemory* un_memory_new(U32 pages, U32 max_pages);
+void un_memory_free(wasmMemory* m);
+/* The import resolver for both modules: it only resolves env.memory, to
+ * the memory set with un_set_resolving_memory on this thread. Functions
+ * link statically. */
+void un_set_resolving_memory(wasmMemory* m);
+void* un_resolve(WasmName module, WasmName name);
 
 #endif

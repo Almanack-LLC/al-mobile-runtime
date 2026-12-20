@@ -435,3 +435,57 @@ unsafe extern "C" {
         flags: u32,
     ) -> u32;
 }
+
+// The kernel runner (c/un_kernel.h).
+pub const UN_HOST_STOP: c_int = 105;
+pub const UN_IRQ_CONSOLE: u32 = 2;
+pub const UN_IRQ_SERIAL: u32 = 1 << 12;
+pub const UN_END_HALT: c_int = 1;
+pub const UN_END_PANIC: c_int = 2;
+pub const UN_END_TRAP: c_int = 3;
+pub const UN_END_FATAL: c_int = 4;
+pub const UN_END_STOPPED: c_int = 5;
+
+#[repr(C)]
+pub struct UnKernelConfig {
+    pub memory_mib: u32,
+    pub distro_path: *const c_char,
+    pub overlay_path: *const c_char,
+    pub boot: *const UnBootOverrides,
+    pub stack_size: usize,
+    pub headroom: usize,
+    pub cols: u32,
+    pub rows: u32,
+}
+
+#[repr(C)]
+pub struct UnKernelResult {
+    pub reason: c_int,
+    pub kind: c_int,
+    pub exit_code: u32,
+    pub message: [c_char; 1024],
+}
+
+unsafe extern "C" {
+    pub fn un_kernel_create(cfg: *const UnKernelConfig, err: *mut c_char, err_len: usize) -> *mut UnKernel;
+    pub fn un_kernel_boot(k: *mut UnKernel, result: *mut UnKernelResult) -> c_int;
+    pub fn un_kernel_push_stdin(k: *mut UnKernel, data: *const u8, len: usize) -> c_int;
+    pub fn un_kernel_take_console(k: *mut UnKernel, dst: *mut u8, cap: usize) -> usize;
+    pub fn un_kernel_set_console_size(k: *mut UnKernel, cols: u32, rows: u32);
+    pub fn un_kernel_request_end(k: *mut UnKernel);
+    pub fn un_kernel_raise(k: *mut UnKernel, mask: u32);
+    pub fn un_kernel_irq_word(k: *mut UnKernel) -> u32;
+}
+
+// Kernel runner tests (c/un_kernel_test.c).
+unsafe extern "C" {
+    pub fn un_kernel_test_run(
+        scen: c_int,
+        cfg: *const UnKernelConfig,
+        log: *mut u64,
+        n: usize,
+        nlog: *mut usize,
+        result: *mut UnKernelResult,
+        after: *mut u32,
+    ) -> c_int;
+}
