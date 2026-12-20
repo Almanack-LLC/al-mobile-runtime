@@ -122,7 +122,13 @@ fn the_pinned_kernel_boots_to_a_shell_and_reads_the_alpine_release() {
         let at = run.wait_for(at, "\x1b[6n", 30);
         run.send("\x1b[1;1R");
         run.send("cat /etc/alpine-release\n");
-        run.wait_for(at, "3.24.4", 30);
+        let at = run.wait_for(at, "3.24.4", 30);
+        // Task 4.4: the absent devices probed cleanly and made no nodes.
+        run.send("ls /dev/fb* /dev/input 2>&1; echo fb-checked\n");
+        let end = run.wait_for(at, "\nfb-checked", 30);
+        let listing = run.out[at..end].to_string();
+        assert!(!listing.contains("/dev/fb0\r") && listing.matches("No such file or directory").count() == 2,
+                "round {round}: {listing:?}");
         let (reason, kind, _, msg) = run.stop();
         assert_eq!((reason, kind), (UN_HOST_STOP, UN_END_STOPPED), "round {round}: {msg}");
     }

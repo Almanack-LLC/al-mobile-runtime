@@ -434,6 +434,7 @@ unsafe extern "C" {
         slot: u32,
         flags: u32,
     ) -> u32;
+}
 
 // The kernel runner (c/un_kernel.h).
 pub const UN_HOST_STOP: c_int = 105;
