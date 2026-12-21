@@ -19,3 +19,10 @@ map="$tmp/g1.map"
 UN_AUDIT_PROBE=$probe cargo rustc --quiet --release --manifest-path "$crate/Cargo.toml" --test g1 -- \
   -C save-temps -C "link-arg=-Wl,-map,$map"
 python3 -I "$ROOT/scripts/audit-exec.py" "$map" "$crate/audit/exec-allowlist.txt"
+
+if [ "$probe" -eq 0 ]; then
+  cli_map="$tmp/unkernel-native.map"
+  cargo rustc --quiet --release --manifest-path "$crate/Cargo.toml" --bin unkernel-native -- \
+    -C save-temps -C "link-arg=-Wl,-map,$cli_map"
+  python3 -I "$ROOT/scripts/audit-exec.py" "$cli_map" "$crate/audit/exec-allowlist.txt"
+fi

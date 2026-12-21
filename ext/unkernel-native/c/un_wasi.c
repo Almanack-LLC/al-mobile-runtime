@@ -164,6 +164,8 @@ struct UnWasi {
 
     ByteQueue stdin_q;
     ByteQueue console_out;
+    un_wasi_output_fn out_cb;
+    void* out_ctx;
     char stderr_buf[STDERR_CAP];
     size_t stderr_len;
 
@@ -252,6 +254,22 @@ size_t un_wasi_stdin_queued(UnWasi* w) {
     return n;
 }
 
+void un_wasi_set_output_cb(UnWasi* w, un_wasi_output_fn cb, void* ctx) {
+    if (w == NULL) return;
+    pthread_mutex_lock(&w->mu);
+    w->out_cb = cb;
+    w->out_ctx = ctx;
+    pthread_mutex_unlock(&w->mu);
+}
+
+size_t un_wasi_console_pending(UnWasi* w) {
+    if (w == NULL) return 0;
+    pthread_mutex_lock(&w->mu);
+    size_t n = w->console_out.len;
+    pthread_mutex_unlock(&w->mu);
+    return n;
+}
+
 size_t un_wasi_take_console_out(UnWasi* w, uint8_t* dst, size_t cap) {
     if (w == NULL || (cap > 0 && dst == NULL)) return 0;
     pthread_mutex_lock(&w->mu);
@@ -259,6 +277,19 @@ size_t un_wasi_take_console_out(UnWasi* w, uint8_t* dst, size_t cap) {
     pthread_mutex_unlock(&w->mu);
     return n;
 }
+
+#ifdef UN_APP_TEST_HOOKS
+int un_wasi_push_console_out(UnWasi* w, const uint8_t* data, size_t len) {
+    if (w == NULL || (len > 0 && data == NULL)) return -1;
+    pthread_mutex_lock(&w->mu);
+    int rc = bq_push(&w->console_out, data, len);
+    un_wasi_output_fn cb = (rc == 0 && len > 0) ? w->out_cb : NULL;
+    void* ctx = w->out_ctx;
+    pthread_mutex_unlock(&w->mu);
+    if (cb != NULL) cb(ctx);
+    return rc;
+}
+#endif
 
 size_t un_wasi_stderr_copy(UnWasi* w, char* dst, size_t cap) {
     if (w == NULL || dst == NULL || cap == 0) return 0;
@@ -386,7 +417,10 @@ uint32_t un_wasi_fd_write(
         if (len == 0) continue;
         if (fd == 1) {
             if (bq_push(&w->console_out, mem + p, len) != 0) {
+                un_wasi_output_fn cb = total > 0 ? w->out_cb : NULL;
+                void* ctx = w->out_ctx;
                 pthread_mutex_unlock(&w->mu);
+                if (cb != NULL) cb(ctx);
                 if (list != stack_iovs) free(list);
                 return UN_WASI_EINVAL;
             }
@@ -395,7 +429,10 @@ uint32_t un_wasi_fd_write(
         }
         total += len;
     }
+    un_wasi_output_fn cb = (fd == 1 && total > 0) ? w->out_cb : NULL;
+    void* ctx = w->out_ctx;
     pthread_mutex_unlock(&w->mu);
+    if (cb != NULL) cb(ctx);
     if (list != stack_iovs) free(list);
     write_u32_le(mem + nwritten_ptr, total);
     return UN_WASI_ESUCCESS;

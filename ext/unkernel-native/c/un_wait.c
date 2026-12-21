@@ -19,6 +19,7 @@ struct UnWaitState {
     pthread_cond_t cv;
     uint32_t pending_io;
     uint32_t pending_wakeup;
+    uint32_t pending_input;
     size_t stdin_queued;
     int ending;
     int end_reason;
@@ -27,6 +28,11 @@ struct UnWaitState {
     UnWaitStats stats;
     un_drain_fn drain_cb;
     void* drain_ctx;
+    uint64_t next_wait_id;
+    UnWaitRecord current_wait;
+    uint64_t watch_id;
+    int watch_done;
+    UnWaitRecord watched_wait;
 };
 
 typedef struct {
@@ -157,6 +163,13 @@ void un_wait_post_wakeup(UnWaitState* st) {
     pthread_mutex_unlock(&st->mu);
 }
 
+void un_wait_post_input(UnWaitState* st) {
+    pthread_mutex_lock(&st->mu);
+    st->pending_input++;
+    pthread_cond_signal(&st->cv);
+    pthread_mutex_unlock(&st->mu);
+}
+
 void un_wait_set_stdin_queued(UnWaitState* st, size_t bytes) {
     pthread_mutex_lock(&st->mu);
     st->stdin_queued = bytes;
@@ -202,6 +215,51 @@ UnWaitStats un_wait_stats(UnWaitState* st) {
     UnWaitStats s = st->stats;
     pthread_mutex_unlock(&st->mu);
     return s;
+}
+
+void un_wait_current(UnWaitState* st, UnWaitRecord* out) {
+    if (out == NULL) return;
+    memset(out, 0, sizeof *out);
+    if (st == NULL) return;
+    pthread_mutex_lock(&st->mu);
+    *out = st->current_wait;
+    pthread_mutex_unlock(&st->mu);
+}
+
+int un_wait_watch(UnWaitState* st, uint64_t id) {
+    if (st == NULL || id == 0) return -1;
+    pthread_mutex_lock(&st->mu);
+    if (st->current_wait.id != id) {
+        pthread_mutex_unlock(&st->mu);
+        return -1;
+    }
+    st->watch_id = id;
+    st->watch_done = 0;
+    memset(&st->watched_wait, 0, sizeof st->watched_wait);
+    pthread_mutex_unlock(&st->mu);
+    return 0;
+}
+
+int un_wait_watched(UnWaitState* st, uint64_t id, UnWaitRecord* out) {
+    if (st == NULL || id == 0) return 0;
+    pthread_mutex_lock(&st->mu);
+    int ready = (st->watch_id == id && st->watch_done);
+    if (ready && out != NULL) {
+        *out = st->watched_wait;
+    }
+    pthread_mutex_unlock(&st->mu);
+    return ready;
+}
+
+static void finish_wait(UnWaitState* st, uint64_t wid, UnWakeCause cause) {
+    uint64_t ended = un_monotonic_ns();
+    if (st->watch_id == wid) {
+        st->watched_wait = st->current_wait;
+        st->watched_wait.ended_ns = ended;
+        st->watched_wait.cause = cause;
+        st->watch_done = 1;
+    }
+    st->current_wait.id = 0;
 }
 
 int un_wait_has_exited(UnWaitState* st) {
@@ -357,29 +415,68 @@ uint32_t un_poll_oneoff(
         return UN_WASI_ESUCCESS;
     }
 
+    /* Compute earliest monotonic deadline across clock subscriptions for
+     * wait observation. */
+    uint64_t obs_started = un_monotonic_ns();
+    uint64_t obs_deadline = UINT64_MAX;
+    for (uint32_t i = 0; i < nsubs; i++) {
+        if (subs[i].tag != UN_WASI_EVENTTYPE_CLOCK) continue;
+        uint64_t d;
+        if (subs[i].clock_id == UN_WASI_CLOCK_REALTIME) {
+            uint64_t rnow = un_realtime_ns();
+            uint64_t rem = subs[i].deadline_ns > rnow ? subs[i].deadline_ns - rnow : 0;
+            d = (UINT64_MAX - obs_started < rem) ? UINT64_MAX : obs_started + rem;
+        } else {
+            d = subs[i].deadline_ns;
+        }
+        if (d < obs_deadline) obs_deadline = d;
+    }
+
     /* Block on the condition variable until the earliest clock deadline,
      * an I/O completion, a host wakeup, stdin arrival, or guest exit. */
     pthread_mutex_lock(&st->mu);
     st->stats.idles++;
+    uint64_t wid = ++st->next_wait_id;
+    st->current_wait.id = wid;
+    st->current_wait.deadline_ns = obs_deadline;
+    st->current_wait.started_ns = obs_started;
+    st->current_wait.ended_ns = 0;
+    st->current_wait.cause = UN_WAKE_NONE;
     for (;;) {
         if (st->ending) {
             int reason = st->end_reason;
             uint32_t code = st->exit_code;
+            finish_wait(st, wid, UN_WAKE_STOP);
             pthread_mutex_unlock(&st->mu);
             if (subs != stack_subs) free(subs);
             if (evs != stack_evs) free(evs);
             transfer_end(reason, code);
         }
-        if (st->pending_io > 0 || st->pending_wakeup > 0) {
+        if (st->pending_input > 0 || st->pending_io > 0 || st->pending_wakeup > 0) {
+            /* Priority when multiple wake sources are pending: INPUT > HOST > IO. */
+            UnWakeCause cause = st->pending_input > 0 ? UN_WAKE_HOST_INPUT
+                              : st->pending_wakeup > 0 ? UN_WAKE_HOST
+                                                       : UN_WAKE_IO;
             st->stats.io_drained += st->pending_io;
-            st->stats.wakeups_drained += st->pending_wakeup;
+            st->stats.wakeups_drained += st->pending_wakeup + st->pending_input;
             st->pending_io = 0;
             st->pending_wakeup = 0;
+            st->pending_input = 0;
             stdin_q = st->stdin_queued;
+            finish_wait(st, wid, cause);
             break;
         }
         stdin_q = st->stdin_queued;
-        if (eval_ready(subs, nsubs, stdin_q, evs) > 0) {
+        size_t rn = eval_ready(subs, nsubs, stdin_q, evs);
+        if (rn > 0) {
+            UnWakeCause cause = UN_WAKE_DEADLINE;
+            for (size_t i = 0; i < rn; i++) {
+                if (evs[i].type == UN_WASI_EVENTTYPE_FD_READ) {
+                    cause = UN_WAKE_HOST_INPUT;
+                    break;
+                }
+            }
+            finish_wait(st, wid, cause);
             break;
         }
 
@@ -395,7 +492,10 @@ uint32_t un_poll_oneoff(
         }
 
         if (has_clock) {
-            if (min_wait_ns == 0) break;
+            if (min_wait_ns == 0) {
+                finish_wait(st, wid, UN_WAKE_DEADLINE);
+                break;
+            }
             /* Cap each wait slice to 1 hour so huge WASI timeouts (e.g.
              * UINT64_MAX) never overflow timespec.tv_sec. */
             const uint64_t MAX_SLICE_NS = 3600ULL * NS_PER_SEC;
@@ -404,20 +504,15 @@ uint32_t un_poll_oneoff(
             struct timespec rel;
             rel.tv_sec = (time_t)(slice_ns / NS_PER_SEC);
             rel.tv_nsec = (long)(slice_ns % NS_PER_SEC);
-            int rc = pthread_cond_timedwait_relative_np(&st->cv, &st->mu, &rel);
+            (void)pthread_cond_timedwait_relative_np(&st->cv, &st->mu, &rel);
 #else
             uint64_t mono_now = un_monotonic_ns();
             uint64_t target = (UINT64_MAX - mono_now < slice_ns) ? UINT64_MAX : mono_now + slice_ns;
             struct timespec abs_ts;
             abs_ts.tv_sec = (time_t)(target / NS_PER_SEC);
             abs_ts.tv_nsec = (long)(target % NS_PER_SEC);
-            int rc = pthread_cond_timedwait(&st->cv, &st->mu, &abs_ts);
+            (void)pthread_cond_timedwait(&st->cv, &st->mu, &abs_ts);
 #endif
-            if (rc == ETIMEDOUT) {
-                stdin_q = st->stdin_queued;
-                /* Re-check in case of coarse timer rounding or capped slice. */
-                if (eval_ready(subs, nsubs, stdin_q, evs) > 0) break;
-            }
         } else {
             pthread_cond_wait(&st->cv, &st->mu);
         }
@@ -461,9 +556,10 @@ uint32_t un_sched_yield(UnWaitState* st) {
     }
     st->stats.yields++;
     st->stats.io_drained += st->pending_io;
-    st->stats.wakeups_drained += st->pending_wakeup;
+    st->stats.wakeups_drained += st->pending_wakeup + st->pending_input;
     st->pending_io = 0;
     st->pending_wakeup = 0;
+    st->pending_input = 0;
     un_drain_fn cb = st->drain_cb;
     void* cb_ctx = st->drain_ctx;
     pthread_mutex_unlock(&st->mu);

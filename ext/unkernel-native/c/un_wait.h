@@ -51,8 +51,31 @@ typedef struct UnWaitStats {
     uint64_t wakeups_drained;
 } UnWaitStats;
 
+typedef enum {
+    UN_WAKE_NONE = 0,
+    UN_WAKE_DEADLINE = 1,
+    UN_WAKE_HOST_INPUT = 2,
+    UN_WAKE_IO = 3,
+    UN_WAKE_STOP = 4,
+    UN_WAKE_HOST = 5,
+} UnWakeCause;
+
+typedef struct UnWaitRecord {
+    uint64_t id;          /* 0: none */
+    uint64_t deadline_ns; /* wait's clock deadline (monotonic), or UINT64_MAX */
+    uint64_t started_ns;
+    uint64_t ended_ns;
+    UnWakeCause cause;    /* UN_WAKE_NONE while still waiting */
+} UnWaitRecord;
+
 UnWaitState* un_wait_new(void);
 void un_wait_free(UnWaitState* st);
+
+/* Diagnostics (thread-safe, coherent under st->mu): observe the blocking
+ * poll_oneoff wait in progress and arm a one-shot watch slot by wait ID. */
+void un_wait_current(UnWaitState* st, UnWaitRecord* out);
+int un_wait_watch(UnWaitState* st, uint64_t id);
+int un_wait_watched(UnWaitState* st, uint64_t id, UnWaitRecord* out);
 
 /* Optional hook invoked on the kernel thread whenever queues are drained
  * (on sched_yield and on wakeup from poll_oneoff). */
@@ -61,6 +84,7 @@ void un_wait_set_drain_cb(UnWaitState* st, un_drain_fn cb, void* ctx);
 /* Thread-safe notifications from I/O or app threads. */
 void un_wait_post_io(UnWaitState* st);
 void un_wait_post_wakeup(UnWaitState* st);
+void un_wait_post_input(UnWaitState* st);
 void un_wait_set_stdin_queued(UnWaitState* st, size_t bytes);
 /* Requests that the guest end with `reason` (e.g. host stop or trap
  * elsewhere): wakes any blocked poll_oneoff and transfers to root without

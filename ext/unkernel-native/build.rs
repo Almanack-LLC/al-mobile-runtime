@@ -125,6 +125,10 @@ fn main() {
 
     let mut host = cc::Build::new();
     common(&mut host);
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_TEST_HOOKS");
+    if env::var_os("CARGO_FEATURE_TEST_HOOKS").is_some() {
+        host.define("UN_APP_TEST_HOOKS", "1");
+    }
     // The frame-walk check (un_fiber_backtrace, task 2.4) follows the
     // frame-pointer chain; both aarch64 ABIs keep it, but say so.
     host.flag("-fno-omit-frame-pointer");
@@ -145,6 +149,7 @@ fn main() {
         .file(manifest.join("c/un_imports.c"))
         .file(manifest.join("c/un_kernel_test.c"))
         .file(manifest.join("c/un_absent.c"))
+        .file(manifest.join("c/un_app.c"))
         .file(&boot_assets_c);
     host.compile("unkernel_host");
 
