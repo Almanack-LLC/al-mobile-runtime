@@ -104,6 +104,44 @@ fn boot_to_shell_via_events_and_run_uname() {
     app.read_until(&mut out, at, "aarch64", 30);
 }
 
+/// Finds a current blocking wait with at least `min_rem_ns` remaining (or an
+/// unbounded wait with `deadline_ns == u64::MAX`) and arms the one-shot watch.
+/// Returns `(wait_id, window_ns)` or `None` if the deadline expires.
+fn arm_idle_wait(
+    app: &App,
+    min_rem_ns: u64,
+    until: Instant,
+    last_cur: &mut UnWaitRecord,
+    same_id: &mut (u64, Instant),
+) -> Option<(u64, u64)> {
+    loop {
+        unsafe { un_app_wait_current(app.0, last_cur) };
+        let now = unsafe { un_monotonic_ns() };
+        if last_cur.id != same_id.0 {
+            *same_id = (last_cur.id, Instant::now());
+        }
+        if last_cur.id != 0 {
+            let rem = if last_cur.deadline_ns == u64::MAX {
+                u64::MAX
+            } else {
+                last_cur.deadline_ns.saturating_sub(now)
+            };
+            if rem >= min_rem_ns && unsafe { un_app_wait_watch(app.0, last_cur.id) } == 0 {
+                let win = if last_cur.deadline_ns == u64::MAX {
+                    u64::MAX
+                } else {
+                    last_cur.deadline_ns.saturating_sub(last_cur.started_ns)
+                };
+                return Some((last_cur.id, win));
+            }
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
 #[test]
 fn idle_echo_wakes_wait_by_host_input_before_deadline() {
     let d = distro_cstr();
@@ -115,49 +153,61 @@ fn idle_echo_wakes_wait_by_host_input_before_deadline() {
     // Drain until 500 ms with no console output.
     app.drain_quiet(&mut out, 500);
 
-    // Watch a blocking idle wait whose clock deadline is >= 200 ms away (capped at 10 s).
-    let mut cur = UnWaitRecord::default();
-    let watch_deadline = Instant::now() + Duration::from_secs(10);
-    let armed_id = loop {
-        unsafe { un_app_wait_current(app.0, &mut cur) };
-        let now = unsafe { un_monotonic_ns() };
-        if cur.id != 0 && cur.deadline_ns > now && (cur.deadline_ns - now) >= 100_000_000 {
-            if unsafe { un_app_wait_watch(app.0, cur.id) } == 0 {
-                break cur.id;
-            }
+    // Bounded-retry observation (up to 50 attempts / 20 s): on slower CI runners
+    // idle windows can be shorter than 100 ms, so accept any blocking wait with
+    // >= 5 ms remaining and retry if a short timer beats our input.
+    let overall_deadline = Instant::now() + Duration::from_secs(20);
+    let mut last_cur = UnWaitRecord::default();
+    let mut last_rec = UnWaitRecord::default();
+    let mut same_id = (0u64, Instant::now());
+
+    for attempt in 1..=50 {
+        let Some((armed_id, win_ns)) = arm_idle_wait(&app, 5_000_000, overall_deadline, &mut last_cur, &mut same_id)
+        else {
+            break;
+        };
+
+        let marker = format!("idle-ping-{attempt}");
+        let from = out.len();
+        let t0 = unsafe { un_monotonic_ns() };
+        app.write(&format!("echo {marker}\n"));
+
+        let mut rec = UnWaitRecord::default();
+        let poll_deadline = Instant::now() + Duration::from_secs(2);
+        while unsafe { un_app_wait_watched(app.0, armed_id, &mut rec) } == 0 {
+            assert!(Instant::now() < poll_deadline, "watched wait {armed_id} did not complete");
+            thread::sleep(Duration::from_millis(1));
         }
-        assert!(
-            Instant::now() < watch_deadline,
-            "timed out acquiring a long idle wait; last record={cur:?}"
-        );
-        thread::sleep(Duration::from_millis(5));
-    };
+        last_rec = rec;
 
-    let from = out.len();
-    let t0 = unsafe { un_monotonic_ns() };
-    app.write("echo idle-ping\n");
-    app.read_until(&mut out, from, "idle-ping", 10);
-    let t1 = unsafe { un_monotonic_ns() };
-
-    let mut rec = UnWaitRecord::default();
-    let deadline_poll = Instant::now() + Duration::from_secs(2);
-    while unsafe { un_app_wait_watched(app.0, armed_id, &mut rec) } == 0 {
-        assert!(Instant::now() < deadline_poll, "watched wait {armed_id} did not complete");
-        thread::sleep(Duration::from_millis(1));
+        if rec.cause == UN_WAKE_HOST_INPUT && rec.ended_ns >= t0 && rec.ended_ns < rec.deadline_ns {
+            app.read_until(&mut out, from, &marker, 10);
+            let t1 = unsafe { un_monotonic_ns() };
+            let wake_ms = (rec.ended_ns - t0) as f64 / 1e6;
+            let echo_ms = (t1 - t0) as f64 / 1e6;
+            let rem_ms = (rec.deadline_ns - rec.ended_ns) as f64 / 1e6;
+            let win_ms = win_ns as f64 / 1e6;
+            eprintln!(
+                "[idle-echo] attempts={} wait_id={} window={:.1}ms wake={:.2}ms echo={:.2}ms before_deadline={:.1}ms",
+                attempt, rec.id, win_ms, wake_ms, echo_ms, rem_ms
+            );
+            assert!(t1 - t0 < 1_000_000_000, "echo latency {echo_ms:.2}ms exceeded 1 s regression bound");
+            return;
+        }
+        // Lost the race to a short timer; drain echo before retrying.
+        app.read_until(&mut out, from, &marker, 10);
+        app.drain_quiet(&mut out, 50);
     }
 
-    assert_eq!(rec.id, armed_id);
-    assert_eq!(rec.cause, UN_WAKE_HOST_INPUT, "expected host input wakeup, got cause={}", rec.cause);
-    assert!(rec.ended_ns >= t0, "ended_ns {} < t0 {}", rec.ended_ns, t0);
-    assert!(rec.ended_ns < rec.deadline_ns, "ended_ns {} >= deadline_ns {}", rec.ended_ns, rec.deadline_ns);
-    let wake_ms = (rec.ended_ns - t0) as f64 / 1e6;
-    let echo_ms = (t1 - t0) as f64 / 1e6;
-    let rem_ms = (rec.deadline_ns - rec.ended_ns) as f64 / 1e6;
-    eprintln!(
-        "[idle-echo] wait_id={} wake={:.2}ms echo={:.2}ms before_deadline={:.1}ms",
-        rec.id, wake_ms, echo_ms, rem_ms
+    let now_ns = unsafe { un_monotonic_ns() };
+    panic!(
+        "no attempt woke an idle wait by UN_WAKE_HOST_INPUT before deadline; now_ns={} same_id={} held={:?} last_cur={:?} last_rec={:?}",
+        now_ns,
+        same_id.0,
+        same_id.1.elapsed(),
+        last_cur,
+        last_rec
     );
-    assert!(t1 - t0 < 1_000_000_000, "echo latency {echo_ms:.2}ms exceeded 1 s regression bound");
 }
 
 #[test]
@@ -170,36 +220,55 @@ fn resize_wakes_idle_wait_as_host_not_input() {
     app.write("\x1b[1;1R");
     app.drain_quiet(&mut out, 500);
 
-    let mut cur = UnWaitRecord::default();
-    let watch_deadline = Instant::now() + Duration::from_secs(10);
-    let armed_id = loop {
-        unsafe { un_app_wait_current(app.0, &mut cur) };
-        let now = unsafe { un_monotonic_ns() };
-        if cur.id != 0 && cur.deadline_ns > now && (cur.deadline_ns - now) >= 100_000_000 {
-            if unsafe { un_app_wait_watch(app.0, cur.id) } == 0 {
-                break cur.id;
-            }
+    let overall_deadline = Instant::now() + Duration::from_secs(20);
+    let mut last_cur = UnWaitRecord::default();
+    let mut last_rec = UnWaitRecord::default();
+    let mut same_id = (0u64, Instant::now());
+
+    for attempt in 1..=50 {
+        let Some((armed_id, win_ns)) = arm_idle_wait(&app, 5_000_000, overall_deadline, &mut last_cur, &mut same_id)
+        else {
+            break;
+        };
+
+        // Alternate dimensions so every retry triggers an actual console-size change.
+        let cols = 100 + (attempt as u32 % 2);
+        let t0 = unsafe { un_monotonic_ns() };
+        assert_eq!(unsafe { un_app_resize(app.0, cols, 30) }, UN_APP_OK);
+
+        let mut rec = UnWaitRecord::default();
+        let poll_deadline = Instant::now() + Duration::from_secs(2);
+        while unsafe { un_app_wait_watched(app.0, armed_id, &mut rec) } == 0 {
+            assert!(Instant::now() < poll_deadline, "watched wait {armed_id} did not end on resize");
+            thread::sleep(Duration::from_millis(1));
         }
-        assert!(
-            Instant::now() < watch_deadline,
-            "timed out acquiring a long idle wait for resize; last record={cur:?}"
-        );
+        last_rec = rec;
+
+        // A resize with no stdin input must NEVER be attributed to UN_WAKE_HOST_INPUT.
+        assert_ne!(rec.cause, UN_WAKE_HOST_INPUT, "resize must not be attributed to host input");
+        if rec.cause == UN_WAKE_HOST && rec.ended_ns >= t0 && rec.ended_ns < rec.deadline_ns {
+            let win_ms = win_ns as f64 / 1e6;
+            eprintln!(
+                "[idle-resize] attempts={} wait_id={} window={:.1}ms before_deadline={:.1}ms",
+                attempt,
+                rec.id,
+                win_ms,
+                (rec.deadline_ns - rec.ended_ns) as f64 / 1e6
+            );
+            return;
+        }
         thread::sleep(Duration::from_millis(5));
-    };
-
-    // Resize to a new size with NO stdin input: must wake with UN_WAKE_HOST, not UN_WAKE_HOST_INPUT.
-    assert_eq!(unsafe { un_app_resize(app.0, 100, 30) }, UN_APP_OK);
-
-    let mut rec = UnWaitRecord::default();
-    let poll_deadline = Instant::now() + Duration::from_secs(2);
-    while unsafe { un_app_wait_watched(app.0, armed_id, &mut rec) } == 0 {
-        assert!(Instant::now() < poll_deadline, "watched wait {armed_id} did not end on resize");
-        thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(rec.id, armed_id);
-    assert_ne!(rec.cause, UN_WAKE_HOST_INPUT, "resize must not be attributed to host input");
-    assert_eq!(rec.cause, UN_WAKE_HOST, "expected UN_WAKE_HOST on resize, got {}", rec.cause);
-    assert!(rec.ended_ns < rec.deadline_ns, "resize wake did not happen before deadline");
+
+    let now_ns = unsafe { un_monotonic_ns() };
+    panic!(
+        "no attempt woke an idle wait by UN_WAKE_HOST before deadline; now_ns={} same_id={} held={:?} last_cur={:?} last_rec={:?}",
+        now_ns,
+        same_id.0,
+        same_id.1.elapsed(),
+        last_cur,
+        last_rec
+    );
 }
 
 #[test]

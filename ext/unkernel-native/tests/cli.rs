@@ -13,6 +13,36 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_unkernel-native")
 }
 
+/// Owns a spawned `Child` and ensures it is killed and reaped on drop (e.g. if
+/// a handshake read panics before `wait_with_deadline` runs).
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+    fn as_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child already taken")
+    }
+    fn wait_deadline(&mut self, limit: Duration, label: &str) -> ExitStatus {
+        wait_with_deadline(self.as_mut(), limit, label)
+    }
+    fn wait_output_deadline(mut self, limit: Duration, label: &str) -> (ExitStatus, String, String) {
+        wait_with_output_deadline(self.0.take().expect("child already taken"), limit, label)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            if matches!(c.try_wait(), Ok(None)) {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+}
+
 /// Polls `stdout` with the remaining deadline before every `read(2)` so the
 /// test never blocks past `secs`.
 fn read_until_pipe(stdout: &mut ChildStdout, acc: &mut String, from: usize, needle: &str, secs: u64) -> usize {
@@ -112,15 +142,18 @@ fn make_filled_pipe() -> (c_int, c_int) {
 
 #[test]
 fn piped_acceptance_recipe_dsr_uname_and_poweroff() {
-    let mut child = Command::new(bin())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
+    let mut child = ChildGuard::new(
+        Command::new(bin())
+            .args(["--timeout", "120"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = child.as_mut().stdin.take().unwrap();
+    let mut stdout = child.as_mut().stdout.take().unwrap();
+    let mut stderr = child.as_mut().stderr.take().unwrap();
     let mut out = String::new();
 
     let at = read_until_pipe(&mut stdout, &mut out, 0, "Welcome to Alpine Linux", 60);
@@ -143,7 +176,7 @@ fn piped_acceptance_recipe_dsr_uname_and_poweroff() {
         let _ = stderr.read_to_end(&mut buf);
         String::from_utf8_lossy(&buf).into_owned()
     });
-    let status = wait_with_deadline(&mut child, Duration::from_secs(15), "piped acceptance poweroff");
+    let status = child.wait_deadline(Duration::from_secs(15), "piped acceptance poweroff");
     let _ = out_t.join();
     let err = err_t.join().unwrap_or_default();
 
@@ -153,21 +186,23 @@ fn piped_acceptance_recipe_dsr_uname_and_poweroff() {
 
 #[test]
 fn scripted_mode_runs_pauses_in_order_and_beats_tty() {
-    let child = Command::new(bin())
-        .args([
-            "--timeout",
-            "15",
-            "--input-delay",
-            "0.5",
-            "--input",
-            "\x1b[1;1R{0.3}echo STEP1\\n{0.3}echo STEP2\\n{0.3}poweroff\\n",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let (status, stdout, stderr) = wait_with_output_deadline(child, Duration::from_secs(20), "scripted pauses");
+    let child = ChildGuard::new(
+        Command::new(bin())
+            .args([
+                "--timeout",
+                "15",
+                "--input-delay",
+                "0.5",
+                "--input",
+                "\x1b[1;1R{0.3}echo STEP1\\n{0.3}echo STEP2\\n{0.3}poweroff\\n",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let (status, stdout, stderr) = child.wait_output_deadline(Duration::from_secs(20), "scripted pauses");
     assert_eq!(status.code(), Some(0), "stderr:\n{stderr}\nstdout:\n{stdout}");
     let p1 = stdout.find("STEP1").expect("STEP1 missing");
     let p2 = stdout.find("STEP2").expect("STEP2 missing");
@@ -180,21 +215,23 @@ fn scripted_mode_runs_pauses_in_order_and_beats_tty() {
         unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) },
         0
     );
-    let child = Command::new(bin())
-        .args([
-            "--timeout",
-            "15",
-            "--input-delay",
-            "0.5",
-            "--input",
-            "\x1b[1;1R{0.3}echo FROM-SCRIPT\\n{0.3}poweroff\\n",
-        ])
-        .stdin(unsafe { Stdio::from_raw_fd(slave) })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let (status, stdout, stderr) = wait_with_output_deadline(child, Duration::from_secs(20), "scripted beats pty");
+    let child = ChildGuard::new(
+        Command::new(bin())
+            .args([
+                "--timeout",
+                "15",
+                "--input-delay",
+                "0.5",
+                "--input",
+                "\x1b[1;1R{0.3}echo FROM-SCRIPT\\n{0.3}poweroff\\n",
+            ])
+            .stdin(unsafe { Stdio::from_raw_fd(slave) })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let (status, stdout, stderr) = child.wait_output_deadline(Duration::from_secs(20), "scripted beats pty");
     unsafe { libc::close(master) };
     assert_eq!(status.code(), Some(0), "stderr:\n{stderr}");
     assert!(stdout.contains("FROM-SCRIPT"), "stdout:\n{stdout}");
@@ -203,16 +240,18 @@ fn scripted_mode_runs_pauses_in_order_and_beats_tty() {
 #[test]
 fn timeout_with_stdin_left_open_exits_124() {
     let t0 = Instant::now();
-    let mut child = Command::new(bin())
-        .args(["--timeout", "2"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let _keep_stdin_open = child.stdin.take().unwrap();
+    let mut child = ChildGuard::new(
+        Command::new(bin())
+            .args(["--timeout", "2"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let _keep_stdin_open = child.as_mut().stdin.take().unwrap();
     let (status, _stdout, stderr) =
-        wait_with_output_deadline(child, Duration::from_millis(4500), "timeout with open stdin");
+        child.wait_output_deadline(Duration::from_millis(4500), "timeout with open stdin");
     let elapsed = t0.elapsed();
     assert_eq!(status.code(), Some(124), "stderr:\n{stderr}");
     assert!(elapsed < Duration::from_millis(4500), "took too long: {elapsed:?}");
@@ -222,20 +261,22 @@ fn timeout_with_stdin_left_open_exits_124() {
 fn timeout_with_stalled_stdout_and_genuinely_stalled_stderr_exits_124() {
     // Part A: stdout held open and unread during a flood.
     let t0 = Instant::now();
-    let mut child = Command::new(bin())
-        .args([
-            "--timeout",
-            "3",
-            "--input",
-            "{0.5}\x1b[1;1R{0.2}seq 1 100000000\\n",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let _stalled_stdout = child.stdout.take().unwrap();
-    let status = wait_with_deadline(&mut child, Duration::from_secs(6), "timeout stalled stdout");
+    let mut child = ChildGuard::new(
+        Command::new(bin())
+            .args([
+                "--timeout",
+                "3",
+                "--input",
+                "{0.5}\x1b[1;1R{0.2}seq 1 100000000\\n",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let _stalled_stdout = child.as_mut().stdout.take().unwrap();
+    let status = child.wait_deadline(Duration::from_secs(6), "timeout stalled stdout");
     let elapsed = t0.elapsed();
     assert_eq!(status.code(), Some(124));
     assert!(elapsed < Duration::from_secs(6), "stalled stdout took {elapsed:?}");
@@ -243,20 +284,22 @@ fn timeout_with_stalled_stdout_and_genuinely_stalled_stderr_exits_124() {
     // Part B: BOTH stdout and a pre-filled (genuinely stalled) stderr pipe held open unread.
     let (err_rd, err_wr) = make_filled_pipe();
     let t1 = Instant::now();
-    let mut child2 = Command::new(bin())
-        .args([
-            "--timeout",
-            "2",
-            "--input",
-            "{0.5}\x1b[1;1R{0.2}seq 1 100000000\\n",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(unsafe { Stdio::from_raw_fd(err_wr) })
-        .spawn()
-        .unwrap();
-    let _stalled_stdout2 = child2.stdout.take().unwrap();
-    let status2 = wait_with_deadline(&mut child2, Duration::from_millis(5500), "timeout stalled stdout+stderr");
+    let mut child2 = ChildGuard::new(
+        Command::new(bin())
+            .args([
+                "--timeout",
+                "2",
+                "--input",
+                "{0.5}\x1b[1;1R{0.2}seq 1 100000000\\n",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(unsafe { Stdio::from_raw_fd(err_wr) })
+            .spawn()
+            .unwrap(),
+    );
+    let _stalled_stdout2 = child2.as_mut().stdout.take().unwrap();
+    let status2 = child2.wait_deadline(Duration::from_millis(5500), "timeout stalled stdout+stderr");
     let elapsed2 = t1.elapsed();
     unsafe { libc::close(err_rd) };
     assert_eq!(status2.code(), Some(124));
@@ -279,12 +322,14 @@ fn terminal_restored_under_sigterm_and_ctrl_bracket_on_pty() {
 
         let slave_dup = unsafe { libc::dup(slave) };
         assert!(slave_dup >= 0);
-        let mut child = Command::new(bin())
-            .stdin(unsafe { Stdio::from_raw_fd(slave_dup) })
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = ChildGuard::new(
+            Command::new(bin())
+                .stdin(unsafe { Stdio::from_raw_fd(slave_dup) })
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
 
         // Poll tcgetattr until raw mode is active (ICANON cleared).
         let raw_deadline = Instant::now() + Duration::from_secs(15);
@@ -294,22 +339,18 @@ fn terminal_restored_under_sigterm_and_ctrl_bracket_on_pty() {
             if (cur.c_lflag & libc::ICANON) == 0 {
                 break;
             }
-            if Instant::now() >= raw_deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("raw mode never took effect ({mode})");
-            }
+            assert!(Instant::now() < raw_deadline, "raw mode never took effect ({mode})");
             thread::sleep(Duration::from_millis(10));
         }
 
         if mode == "sigterm" {
-            assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) }, 0);
+            assert_eq!(unsafe { libc::kill(child.as_mut().id() as libc::pid_t, libc::SIGTERM) }, 0);
         } else {
             let ctrl_rb: u8 = 29;
             assert_eq!(unsafe { libc::write(master, (&ctrl_rb as *const u8).cast::<c_void>(), 1) }, 1);
         }
 
-        let status = wait_with_deadline(&mut child, Duration::from_secs(10), mode);
+        let status = child.wait_deadline(Duration::from_secs(10), mode);
         assert_eq!(status.code(), Some(0), "mode={mode}");
 
         let mut after: libc::termios = unsafe { std::mem::zeroed() };
@@ -338,18 +379,20 @@ fn terminal_restored_under_sigterm_and_ctrl_bracket_on_pty() {
 #[test]
 fn stalled_stdout_when_guest_exits_finishes_with_status_0() {
     let t0 = Instant::now();
-    let mut child = Command::new(bin())
-        .args([
-            "--input",
-            "{0.5}\x1b[1;1R{0.2}seq 1 50000; poweroff\\n",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stalled_stdout = child.stdout.take().unwrap();
-    let status = wait_with_deadline(&mut child, Duration::from_secs(10), "stalled stdout guest exit");
+    let mut child = ChildGuard::new(
+        Command::new(bin())
+            .args([
+                "--input",
+                "{0.5}\x1b[1;1R{0.2}seq 1 50000; poweroff\\n",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stalled_stdout = child.as_mut().stdout.take().unwrap();
+    let status = child.wait_deadline(Duration::from_secs(10), "stalled stdout guest exit");
     let elapsed = t0.elapsed();
     // Drain after exit.
     let mut sink = Vec::new();
@@ -360,36 +403,40 @@ fn stalled_stdout_when_guest_exits_finishes_with_status_0() {
 
 #[test]
 fn closed_stdout_early_ignores_sigpipe_and_exits_0() {
-    let mut child = Command::new(bin())
-        .args([
-            "--timeout",
-            "15",
-            "--input",
-            "{0.5}\x1b[1;1R{0.2}uname -a; poweroff\\n",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = ChildGuard::new(
+        Command::new(bin())
+            .args([
+                "--timeout",
+                "15",
+                "--input",
+                "{0.5}\x1b[1;1R{0.2}uname -a; poweroff\\n",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     // Close our end of stdout immediately.
-    drop(child.stdout.take().unwrap());
+    drop(child.as_mut().stdout.take().unwrap());
     let (status, _stdout, stderr) =
-        wait_with_output_deadline(child, Duration::from_secs(20), "closed stdout early");
+        child.wait_output_deadline(Duration::from_secs(20), "closed stdout early");
     assert_eq!(status.code(), Some(0), "stderr:\n{stderr}");
 }
 
 #[test]
 fn usage_errors_and_bad_boot_configs_exit_1() {
     let run = |args: &[&str]| {
-        let child = Command::new(bin())
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        wait_with_output_deadline(child, Duration::from_secs(10), "usage error")
+        let child = ChildGuard::new(
+            Command::new(bin())
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        child.wait_output_deadline(Duration::from_secs(10), "usage error")
     };
 
     // Unsupported option.
@@ -431,15 +478,17 @@ fn usage_errors_and_bad_boot_configs_exit_1() {
 
 #[test]
 fn initrd_none_with_distro_alpine_uses_js_ro_cmdline() {
-    let child = Command::new(bin())
-        .args(["--initrd", "none", "--distro", "alpine", "--timeout", "2"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let child = ChildGuard::new(
+        Command::new(bin())
+            .args(["--initrd", "none", "--distro", "alpine", "--timeout", "2"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let (status, stdout, stderr) =
-        wait_with_output_deadline(child, Duration::from_secs(6), "initrd none distro alpine");
+        child.wait_output_deadline(Duration::from_secs(6), "initrd none distro alpine");
     assert!(
         stdout.contains("root=/dev/wda ro"),
         "expected root=/dev/wda ro in kernel log; code={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",

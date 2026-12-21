@@ -347,27 +347,6 @@ fn parse_args() -> Result<Option<CliOpts>, String> {
         None => None,
     };
 
-    // Validate all timer deadlines against Instant::checked_add (including the
-    // +2 s shutdown grace window for --timeout) so oversized finite values exit
-    // 1 as usage errors rather than panicking after boot.
-    let now = Instant::now();
-    if let Some(d) = timeout {
-        if now
-            .checked_add(d)
-            .and_then(|t| t.checked_add(Duration::from_secs(2)))
-            .is_none()
-        {
-            return Err("--timeout: duration exceeds supported clock range".into());
-        }
-    }
-    if let Some(ref steps) = input {
-        for s in steps {
-            if now.checked_add(s.at).is_none() {
-                return Err("--input: accumulated pause exceeds supported clock range".into());
-            }
-        }
-    }
-
     Ok(Some(CliOpts {
         distro,
         overlay,
@@ -643,6 +622,35 @@ fn main() {
         }
     }
 
+    // Compute all absolute timer deadlines BEFORE un_app_boot and before any
+    // thread is spawned, so an out-of-range duration exits 1 with no app or
+    // reader thread to tear down.
+    let boot_start = Instant::now();
+    let timeout_at = match opts.timeout {
+        Some(d) => match boot_start
+            .checked_add(d)
+            .and_then(|t| t.checked_add(Duration::from_secs(2)).map(|_| t))
+        {
+            Some(t) => Some(t),
+            None => {
+                eprintln!("[host] --timeout: duration exceeds supported clock range");
+                process::exit(1);
+            }
+        },
+        None => None,
+    };
+    let scripted = opts.input.is_some();
+    let mut script_steps: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+    for step in opts.input.unwrap_or_default() {
+        match boot_start.checked_add(step.at) {
+            Some(at) => script_steps.push_back((at, step.bytes)),
+            None => {
+                eprintln!("[host] --input: accumulated pause exceeds supported clock range");
+                process::exit(1);
+            }
+        }
+    }
+
     let app_cfg = UnAppConfig {
         kernel: UnKernelConfig {
             memory_mib: opts.mem_mib,
@@ -668,7 +676,6 @@ fn main() {
     }
 
     // Mode selection (cli.mjs:587): scripted beats TTY; else interactive if stdin is a TTY; else piped.
-    let scripted = opts.input.is_some();
     let stdin_is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
     let interactive = !scripted && stdin_is_tty;
     let mut watch_stdin = !scripted;
@@ -755,33 +762,6 @@ fn main() {
             libc::close(out_done_wr);
         }
     });
-
-    let boot_start = Instant::now();
-    let timeout_at = match opts.timeout {
-        Some(d) => match boot_start
-            .checked_add(d)
-            .and_then(|t| t.checked_add(Duration::from_secs(2)).map(|_| t))
-        {
-            Some(t) => Some(t),
-            None => {
-                eprintln!("[host] --timeout: duration exceeds supported clock range");
-                unsafe { un_app_free(app) };
-                process::exit(1);
-            }
-        },
-        None => None,
-    };
-    let mut script_steps: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
-    for step in opts.input.unwrap_or_default() {
-        match boot_start.checked_add(step.at) {
-            Some(at) => script_steps.push_back((at, step.bytes)),
-            None => {
-                eprintln!("[host] --input: accumulated pause exceeds supported clock range");
-                unsafe { un_app_free(app) };
-                process::exit(1);
-            }
-        }
-    }
 
     // Controller main loop: decides the single end event and latches status.
     enum EndWin {
