@@ -16,15 +16,25 @@
 #include <stdint.h>
 
 #include "un_kernel.h"
+#include "un_kwtty.h"
 #include "un_wait.h"
 
 typedef struct UnApp UnApp;
+typedef struct UnKwttySession UnAppProc;
 
 enum {
     UN_APP_OK = 0,
     UN_APP_EIO = -5,
+    UN_APP_ENODEV = -19,       /* vsock disabled (--no-vsock) */
     UN_APP_EINVAL = -22,
+    UN_APP_EPIPE = -32,        /* write/resize/kill on ended or poisoned session */
+    UN_APP_EPROTO = -71,       /* malformed kwtty frame / bad OPENED */
     UN_APP_EUNSUPPORTED = -95,
+    UN_APP_ECONNABORTED = -103,/* guest kernel exited or un_app_proc_cancel called */
+    UN_APP_ECONNRESET = -104,  /* reset/closed before OPENED */
+    UN_APP_ETIMEDOUT = -110,   /* connect / OPENED / write / ctrl / poweroff timeout */
+    UN_APP_ECONNREFUSED = -111,/* vsock RST on connect */
+    UN_APP_EREMOTE = -121,     /* kwtty ERROR frame before OPENED (ENOENT, EACCES, etc.) */
 };
 
 typedef struct UnAppConfig {
@@ -38,6 +48,12 @@ typedef struct UnAppConfig {
      * the kernel thread. */
     void (*on_end)(void* ctx);
     void* on_end_ctx;
+    /* Optional: called synchronously on the thread invoking un_app_spawn with
+     * no internal locks held, for one-time host notices such as default-user
+     * fallback (never written to command stderr). Kept until un_app_free
+     * returns, so on_diag_ctx must stay valid until un_app_free completes. */
+    un_diag_fn on_diag;
+    void* on_diag_ctx;
 } UnAppConfig;
 /* The config and everything it points to (paths, UnBootOverrides, a custom
  * initrd, the cmdline) are borrowed for the un_app_boot call only. */
@@ -86,6 +102,51 @@ int un_app_set_jit(UnApp* a, int on);
  * Caller must ensure no other thread is in, or will enter, an un_app_* call
  * on `a`. Blocks until the guest reaches a safe point. */
 void un_app_free(UnApp* a);
+
+/* Graceful guest shutdown via kwtty (/sbin/poweroff as root).
+ * Waits up to timeout_ms (<= 0: 30000 ms) for the guest kernel to halt.
+ * Returns UN_APP_OK if guest halted with UN_END_HALT and exit_code == 0,
+ * UN_APP_ETIMEDOUT if timeout_ms elapsed, UN_APP_ENODEV if vsock is disabled,
+ * or UN_APP_EIO otherwise. */
+int un_app_poweroff(UnApp* a, int timeout_ms);
+
+/* ---- Guest process spawning over kwtty (task 4.3, design D8, D9) -------
+ *
+ * Threading contract:
+ *  - One reader thread at a time (un_app_proc_read).
+ *  - un_app_proc_write, close_stdin, resize, kill, cancel, and pid are
+ *    thread-safe and may run concurrently with read and with each other.
+ *  - un_app_proc_free requires caller quiescence on `p` (call cancel first to
+ *    unblock any threads in write/read, join them, then free).
+ *  - UnAppProc holds no UnApp or UnKernel pointer (only refcounted UnVsock),
+ *    so un_app_free while a proc is live never UAFs. */
+UnAppProc* un_app_spawn(
+    UnApp* a,
+    const UnAppSpawnConfig* cfg,
+    int* out_rc,
+    char* err,
+    size_t err_len
+);
+uint32_t un_app_proc_pid(const UnAppProc* p);
+int un_app_proc_write(
+    UnAppProc* p,
+    const uint8_t* data,
+    size_t len,
+    int timeout_ms,
+    size_t* written
+);
+int un_app_proc_close_stdin(UnAppProc* p);
+int un_app_proc_resize(UnAppProc* p, uint16_t cols, uint16_t rows);
+int un_app_proc_kill(UnAppProc* p, const char* signal_name, int timeout_ms);
+void un_app_proc_cancel(UnAppProc* p);
+int un_app_proc_read(
+    UnAppProc* p,
+    uint8_t* buf,
+    size_t cap,
+    int timeout_ms,
+    UnAppProcEvent* ev
+);
+void un_app_proc_free(UnAppProc* p);
 
 /* Diagnostics (thread-safe; forwards to un_wait_*). */
 void un_app_wait_current(UnApp* a, UnWaitRecord* out);

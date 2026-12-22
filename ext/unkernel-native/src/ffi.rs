@@ -528,12 +528,66 @@ pub struct UnApp {
 
 pub const UN_APP_OK: c_int = 0;
 pub const UN_APP_EIO: c_int = -5;
+pub const UN_APP_ENODEV: c_int = -19;
 pub const UN_APP_EINVAL: c_int = -22;
+pub const UN_APP_EPIPE: c_int = -32;
+pub const UN_APP_EPROTO: c_int = -71;
 pub const UN_APP_EUNSUPPORTED: c_int = -95;
+pub const UN_APP_ECONNABORTED: c_int = -103;
+pub const UN_APP_ECONNRESET: c_int = -104;
+pub const UN_APP_ETIMEDOUT: c_int = -110;
+pub const UN_APP_ECONNREFUSED: c_int = -111;
+pub const UN_APP_EREMOTE: c_int = -121;
 
 pub const UN_APP_EV_NONE: c_int = 0;
 pub const UN_APP_EV_CONSOLE: c_int = 1;
 pub const UN_APP_EV_EXIT: c_int = 2;
+
+pub const UN_SPAWN_PTY: c_int = 0;
+pub const UN_SPAWN_PIPES: c_int = 1;
+
+pub const UN_PROC_EV_NONE: c_int = 0;
+pub const UN_PROC_EV_STDOUT: c_int = 1;
+pub const UN_PROC_EV_STDERR: c_int = 2;
+pub const UN_PROC_EV_EXIT: c_int = 3;
+
+pub const UN_PROC_END_EXIT: c_int = 1;
+pub const UN_PROC_END_SIGNAL: c_int = 2;
+pub const UN_PROC_END_LOST: c_int = 3;
+pub const UN_PROC_END_ERROR: c_int = 4;
+
+#[repr(C)]
+pub struct UnAppProc {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct UnAppSpawnConfig {
+    pub file: *const c_char,
+    pub args: *const *const c_char,
+    pub argc: usize,
+    pub env: *const *const c_char,
+    pub envc: usize,
+    pub cwd: *const c_char,
+    pub user: *const c_char,
+    pub term: *const c_char,
+    pub mode: c_int,
+    pub cols: u16,
+    pub rows: u16,
+    pub timeout_ms: c_int,
+}
+
+#[repr(C)]
+pub struct UnAppProcEvent {
+    pub type_: c_int,
+    pub len: usize,
+    pub end_kind: c_int,
+    pub exit_code: c_int,
+    pub signal: c_int,
+    pub core_dumped: c_int,
+    pub status: c_int,
+    pub message: [c_char; 256],
+}
 
 #[repr(C)]
 pub struct UnAppConfig {
@@ -541,6 +595,8 @@ pub struct UnAppConfig {
     pub jit: c_int,
     pub on_end: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_end_ctx: *mut c_void,
+    pub on_diag: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
+    pub on_diag_ctx: *mut c_void,
 }
 
 #[repr(C)]
@@ -564,8 +620,47 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn un_app_ended(a: *mut UnApp, result: *mut UnKernelResult) -> c_int;
     pub fn un_app_stop(a: *mut UnApp);
+    pub fn un_app_poweroff(a: *mut UnApp, timeout_ms: c_int) -> c_int;
     pub fn un_app_set_jit(a: *mut UnApp, on: c_int) -> c_int;
     pub fn un_app_free(a: *mut UnApp);
+
+    pub fn un_app_spawn(
+        a: *mut UnApp,
+        cfg: *const UnAppSpawnConfig,
+        out_rc: *mut c_int,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> *mut UnAppProc;
+    pub fn un_app_proc_pid(p: *const UnAppProc) -> u32;
+    pub fn un_app_proc_write(
+        p: *mut UnAppProc,
+        data: *const u8,
+        len: usize,
+        timeout_ms: c_int,
+        written: *mut usize,
+    ) -> c_int;
+    pub fn un_app_proc_close_stdin(p: *mut UnAppProc) -> c_int;
+    pub fn un_app_proc_resize(p: *mut UnAppProc, cols: u16, rows: u16) -> c_int;
+    pub fn un_app_proc_kill(p: *mut UnAppProc, signal_name: *const c_char, timeout_ms: c_int) -> c_int;
+    pub fn un_app_proc_cancel(p: *mut UnAppProc);
+    pub fn un_app_proc_read(
+        p: *mut UnAppProc,
+        buf: *mut u8,
+        cap: usize,
+        timeout_ms: c_int,
+        ev: *mut UnAppProcEvent,
+    ) -> c_int;
+    pub fn un_app_proc_free(p: *mut UnAppProc);
+
+    pub fn un_kwtty_open(
+        vsock: *mut UnVsock,
+        cfg: *const UnAppSpawnConfig,
+        on_diag: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
+        on_diag_ctx: *mut c_void,
+        out_rc: *mut c_int,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> *mut UnAppProc;
 
     pub fn un_app_wait_current(a: *mut UnApp, out: *mut UnWaitRecord);
     pub fn un_app_wait_watch(a: *mut UnApp, id: u64) -> c_int;

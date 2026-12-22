@@ -62,7 +62,7 @@ A failed gate stops the change. Record what failed in
 
 - [ ] 4.1 Port console/serial, clocks, random and the WASI fd calls from the pinned JS host. Verify: the kernel boot log on the desktop matches Node's up to timestamps.
 - [ ] 4.2 Port the block devices: read-only erofs from the bundled image, plus the in-memory overlay. Verify: the image hash is unchanged after a guest write, and after a reboot the write is gone.
-- [ ] 4.3 Port the vsock guest agent (`spawn`, `exec`, pty, resize, exit status). Also add `spawn` and a guest `poweroff` to the app API (D9's remaining calls), and `run -- CMD` to the CLI. Verify:
+- [x] 4.3 Port the vsock guest agent (`spawn`, `exec`, pty, resize, exit status). Also add `spawn` and a guest `poweroff` to the app API (D9's remaining calls), and `run -- CMD` to the CLI. Verify:
   - `/bin/sh -l` in an 80x24 pty, resized to 100x30, prints `30 100` for `stty size`;
   - `unkernel-native run -- uname -a` prints `aarch64` and exits with the command's status;
   - `un_app_poweroff` shuts the guest down cleanly, with halt code 0.

@@ -23,6 +23,8 @@ struct UnApp {
     UnKernelResult result;
     void (*on_end)(void* ctx);
     void* on_end_ctx;
+    un_diag_fn on_diag;
+    void* on_diag_ctx;
 #ifdef UN_APP_TEST_HOOKS
     /* One-shot test hook run inside un_app_read after the predicate check
      * and before waiting, while a->mu is held. */
@@ -111,6 +113,8 @@ UnApp* un_app_boot(const UnAppConfig* cfg, char* err, size_t err_len) {
     a->kernel = k;
     a->on_end = cfg->on_end;
     a->on_end_ctx = cfg->on_end_ctx;
+    a->on_diag = cfg->on_diag;
+    a->on_diag_ctx = cfg->on_diag_ctx;
 
     if (pthread_mutex_init(&a->mu, NULL) != 0) {
         un_kernel_free(k);
@@ -282,6 +286,141 @@ void un_app_stop(UnApp* a) {
 int un_app_set_jit(UnApp* a, int on) {
     if (a == NULL) return UN_APP_EINVAL;
     return on == 0 ? UN_APP_OK : UN_APP_EUNSUPPORTED;
+}
+
+UnAppProc* un_app_spawn(
+    UnApp* a,
+    const UnAppSpawnConfig* cfg,
+    int* out_rc,
+    char* err,
+    size_t err_len
+) {
+    if (a == NULL) {
+        if (out_rc != NULL) *out_rc = UN_APP_EINVAL;
+        errf(err, err_len, "un_app_spawn: NULL app");
+        return NULL;
+    }
+    return un_kwtty_open(
+        un_kernel_vsock(a->kernel), cfg, a->on_diag, a->on_diag_ctx, out_rc, err, err_len
+    );
+}
+
+uint32_t un_app_proc_pid(const UnAppProc* p) {
+    return un_kwtty_pid(p);
+}
+
+int un_app_proc_write(
+    UnAppProc* p,
+    const uint8_t* data,
+    size_t len,
+    int timeout_ms,
+    size_t* written
+) {
+    return un_kwtty_write(p, data, len, timeout_ms, written);
+}
+
+int un_app_proc_close_stdin(UnAppProc* p) {
+    return un_kwtty_close_stdin(p);
+}
+
+int un_app_proc_resize(UnAppProc* p, uint16_t cols, uint16_t rows) {
+    return un_kwtty_resize(p, cols, rows);
+}
+
+int un_app_proc_kill(UnAppProc* p, const char* signal_name, int timeout_ms) {
+    return un_kwtty_kill(p, signal_name, timeout_ms);
+}
+
+void un_app_proc_cancel(UnAppProc* p) {
+    un_kwtty_cancel(p);
+}
+
+int un_app_proc_read(
+    UnAppProc* p,
+    uint8_t* buf,
+    size_t cap,
+    int timeout_ms,
+    UnAppProcEvent* ev
+) {
+    return un_kwtty_read(p, buf, cap, timeout_ms, ev);
+}
+
+void un_app_proc_free(UnAppProc* p) {
+    un_kwtty_free(p);
+}
+
+int un_app_poweroff(UnApp* a, int timeout_ms) {
+    if (a == NULL) return UN_APP_EINVAL;
+
+    int budget_ms = (timeout_ms > 0) ? timeout_ms : UN_KWTTY_DEFAULT_TIMEOUT_MS;
+    uint64_t now = un_monotonic_ns();
+    uint64_t add = (uint64_t)budget_ms * NS_PER_MS;
+    uint64_t deadline = (UINT64_MAX - now < add) ? UINT64_MAX : now + add;
+
+    /* Already ended? */
+    pthread_mutex_lock(&a->mu);
+    if (a->ended) {
+        int ok = (a->result.kind == UN_END_HALT && a->result.exit_code == 0);
+        pthread_mutex_unlock(&a->mu);
+        return ok ? UN_APP_OK : UN_APP_EIO;
+    }
+    pthread_mutex_unlock(&a->mu);
+
+    UnAppSpawnConfig scfg;
+    memset(&scfg, 0, sizeof scfg);
+    scfg.file = "/sbin/poweroff";
+    scfg.user = "root";
+    scfg.mode = UN_SPAWN_PIPES;
+    scfg.timeout_ms = budget_ms;
+
+    int src = UN_APP_OK;
+    UnAppProc* p = un_app_spawn(a, &scfg, &src, NULL, 0);
+    if (p == NULL) {
+        if (src == UN_APP_ENODEV || src == UN_APP_ETIMEDOUT) return src;
+        if (src != UN_APP_ECONNABORTED) return src;
+        /* ECONNABORTED: guest ended while connecting — inspect a->result below. */
+    } else {
+        /* Close stdin with our deadline, then read until EXIT/LOST before
+         * freeing so we never send OP_RST while /sbin/poweroff is signaling init. */
+        (void)un_kwtty_close_stdin_deadline(p, deadline);
+        uint8_t discard[1024];
+        for (;;) {
+            uint64_t t = un_monotonic_ns();
+            if (t >= deadline) break;
+            uint64_t rem_ms = (deadline - t + NS_PER_MS - 1) / NS_PER_MS;
+            int r_tmo = rem_ms > (uint64_t)INT32_MAX ? INT32_MAX : (int)rem_ms;
+            UnAppProcEvent ev;
+            int rrc = un_app_proc_read(p, discard, sizeof discard, r_tmo, &ev);
+            if (rrc != UN_APP_OK || ev.type == UN_PROC_EV_EXIT) break;
+        }
+        un_app_proc_free(p);
+    }
+
+    /* Wait for guest kernel to finish halting until deadline. */
+    pthread_mutex_lock(&a->mu);
+    while (!a->ended) {
+        uint64_t t = un_monotonic_ns();
+        if (t >= deadline) {
+            pthread_mutex_unlock(&a->mu);
+            return UN_APP_ETIMEDOUT;
+        }
+        uint64_t rem_ns = deadline - t;
+#if defined(__APPLE__)
+        struct timespec rel;
+        rel.tv_sec = (time_t)(rem_ns / NS_PER_SEC);
+        rel.tv_nsec = (long)(rem_ns % NS_PER_SEC);
+        (void)pthread_cond_timedwait_relative_np(&a->cv, &a->mu, &rel);
+#else
+        (void)rem_ns;
+        struct timespec abs_ts;
+        abs_ts.tv_sec = (time_t)(deadline / NS_PER_SEC);
+        abs_ts.tv_nsec = (long)(deadline % NS_PER_SEC);
+        (void)pthread_cond_timedwait(&a->cv, &a->mu, &abs_ts);
+#endif
+    }
+    int ok = (a->result.kind == UN_END_HALT && a->result.exit_code == 0);
+    pthread_mutex_unlock(&a->mu);
+    return ok ? UN_APP_OK : UN_APP_EIO;
 }
 
 void un_app_free(UnApp* a) {

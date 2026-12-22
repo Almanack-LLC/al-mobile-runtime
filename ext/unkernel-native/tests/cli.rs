@@ -495,3 +495,163 @@ fn initrd_none_with_distro_alpine_uses_js_ro_cmdline() {
         status.code()
     );
 }
+
+#[test]
+fn run_subcommand_uname_and_stdout_stderr_exit_status() {
+    // 1. Task 4.3 check 2: `unkernel-native run -- uname -a` -> aarch64, empty stderr, exit 0.
+    let child = ChildGuard::new(
+        Command::new(bin())
+            .args(["run", "--", "uname", "-a"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let (status, stdout, stderr) =
+        child.wait_output_deadline(Duration::from_secs(30), "run -- uname -a");
+    assert_eq!(status.code(), Some(0), "stderr:\n{stderr}");
+    assert!(stdout.contains("aarch64"), "expected aarch64 in stdout:\n{stdout}");
+    assert!(stderr.is_empty(), "run mode stderr must be pure (empty), got:\n{stderr}");
+
+    // 2. Separate stdout/stderr and non-zero exit code propagation.
+    let child2 = ChildGuard::new(
+        Command::new(bin())
+            .args(["run", "--", "sh", "-c", "echo out; echo err >&2; exit 42"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let (st2, out2, err2) =
+        child2.wait_output_deadline(Duration::from_secs(30), "run -- stdout/stderr/42");
+    assert_eq!(st2.code(), Some(42));
+    assert_eq!(out2, "out\n");
+    assert_eq!(err2, "err\n");
+}
+
+#[test]
+fn run_subcommand_stdin_left_open_and_stalled_pipes() {
+    // 1. Stdin left open while CMD exits -> exits 0 promptly without hanging.
+    {
+        let mut child = ChildGuard::new(
+            Command::new(bin())
+                .args(["run", "--", "true"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let _keep_stdin_open = child.as_mut().stdin.take().unwrap();
+        let (st, out, err) = child.wait_output_deadline(Duration::from_secs(30), "run stdin open");
+        assert_eq!(st.code(), Some(0), "out={out:?} err={err:?}");
+    }
+
+    // 2. Small output within 256 KiB queue with PREFILLED stdout pipe (fd 1 genuinely blocks)
+    //    -> EXIT(7) reached, CLI exits 7 within deadline D via _exit(7).
+    {
+        let mut pfds = [0 as c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pfds.as_mut_ptr()) }, 0);
+        let (rd, wr) = (pfds[0], pfds[1]);
+        unsafe {
+            let fl = libc::fcntl(wr, libc::F_GETFL);
+            assert!(fl >= 0);
+            assert_eq!(libc::fcntl(wr, libc::F_SETFL, fl | libc::O_NONBLOCK), 0);
+            let fill = [b'Z'; 4096];
+            loop {
+                let n = libc::write(wr, fill.as_ptr().cast::<c_void>(), fill.len());
+                if n <= 0 {
+                    break;
+                }
+            }
+            // Restore blocking mode on wr before handing to child stdout.
+            assert_eq!(libc::fcntl(wr, libc::F_SETFL, fl), 0);
+        }
+        let t0 = Instant::now();
+        let mut child = ChildGuard::new(
+            Command::new(bin())
+                .args(["run", "--", "sh", "-c", "echo hi; exit 7"])
+                .stdin(Stdio::null())
+                .stdout(unsafe { Stdio::from_raw_fd(wr) })
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let st = child.wait_deadline(Duration::from_secs(30), "run prefilled stdout exit 7");
+        let elapsed = t0.elapsed();
+        unsafe { libc::close(rd) };
+        assert_eq!(st.code(), Some(7), "expected exit 7 via D + _exit, elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_secs(10), "prefilled stdout exit 7 took too long: {elapsed:?}");
+    }
+
+    // 2b. Guest ends mid-command (`poweroff -f`): queued stdout ("bye\n") is preserved
+    //     and drained before exit (not discarded by aborting output queues).
+    {
+        let child = ChildGuard::new(
+            Command::new(bin())
+                .args(["run", "--user", "root", "--", "sh", "-c", "echo bye; poweroff -f"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let (st, out, err) =
+            child.wait_output_deadline(Duration::from_secs(30), "run guest ended preserves output");
+        assert_eq!(st.code(), Some(255), "out={out:?} err={err:?}");
+        assert!(out.contains("bye\n"), "queued output before guest halt was lost: out={out:?}");
+    }
+
+    // 3. Output far beyond 256 KiB queue + pipe capacity (2 MiB) with unread stdout + --timeout 2
+    //    -> lossless backpressure stalls command, timeout exits 124 within timeout + 4 s.
+    {
+        let t0 = Instant::now();
+        let mut child = ChildGuard::new(
+            Command::new(bin())
+                .args(["run", "--timeout", "2", "--", "sh", "-c", "yes | head -c 2097152"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let _stalled_stdout = child.as_mut().stdout.take().unwrap();
+        let st = child.wait_deadline(Duration::from_secs(7), "run 2MiB stalled stdout timeout");
+        let elapsed = t0.elapsed();
+        assert_eq!(st.code(), Some(124), "elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_secs(6), "took {elapsed:?}");
+    }
+
+    // 4. Stalled peer credit + stdin flooding on --timeout 2 -> exits 124 within timeout + 4 s.
+    {
+        let t0 = Instant::now();
+        let mut child = ChildGuard::new(
+            Command::new(bin())
+                .args(["run", "--timeout", "2", "--", "sleep", "100"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut stdin = child.as_mut().stdin.take().unwrap();
+        let stop_pump = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_pump_t = std::sync::Arc::clone(&stop_pump);
+        let pumper = thread::spawn(move || {
+            let chunk = [b'P'; 4096];
+            while !stop_pump_t.load(std::sync::atomic::Ordering::Relaxed) {
+                if stdin.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        let st = child.wait_deadline(Duration::from_secs(7), "run stdin flood sleep 100 timeout");
+        let elapsed = t0.elapsed();
+        stop_pump.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = pumper.join();
+        assert_eq!(st.code(), Some(124), "elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_secs(6), "took {elapsed:?}");
+    }
+}

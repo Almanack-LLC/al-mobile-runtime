@@ -21,8 +21,12 @@ Usage: unkernel-native [--distro alpine|none|FILE] [--overlay FILE]
        [--size COLSxROWS] [--timeout seconds] [--input \"text\"]
        [--input-delay seconds] [--no-jit] [--no-net] [--no-vsock]
 
+       unkernel-native [boot-opts] run [--user NAME] [--cwd DIR]
+       [--env KEY=VAL]... -- CMD [ARGS...]
+
 Interactive when stdin is a TTY (raw mode; Ctrl-] quits).
-Exit codes: guest halt code (0/1/2), 124 --timeout, 253 panic, 254 trap, 255 fatal.";
+`run -- CMD` runs CMD in pipes mode over vsock (stdout/stderr separated).
+Exit codes: guest halt/command code, 124 --timeout, 253 panic, 254 trap, 255 fatal.";
 
 static SIG_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
 static TERMIOS_SAVED: AtomicBool = AtomicBool::new(false);
@@ -39,7 +43,12 @@ extern "C" fn restore_terminal() {
 extern "C" fn on_signal(sig: c_int) {
     let fd = SIG_PIPE_WR.load(Ordering::Relaxed);
     if fd >= 0 {
-        let b: u8 = if sig == libc::SIGWINCH { b'W' } else { b'Q' };
+        let b: u8 = match sig {
+            libc::SIGWINCH => b'W',
+            libc::SIGINT => b'I',
+            libc::SIGTERM => b'T',
+            _ => b'H',
+        };
         unsafe {
             let _ = libc::write(fd, (&b as *const u8).cast::<c_void>(), 1);
         }
@@ -144,6 +153,13 @@ struct ScheduledInput {
     bytes: Vec<u8>,
 }
 
+struct RunSpec {
+    cmd: Vec<String>,
+    user: Option<String>,
+    cwd: Option<String>,
+    env: Vec<String>,
+}
+
 struct CliOpts {
     distro: DistroArg,
     overlay: Option<PathBuf>,
@@ -153,6 +169,8 @@ struct CliOpts {
     size: Option<(u32, u32)>,
     timeout: Option<Duration>,
     input: Option<Vec<ScheduledInput>>,
+    no_vsock: bool,
+    run: Option<RunSpec>,
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32), String> {
@@ -267,6 +285,12 @@ fn parse_args() -> Result<Option<CliOpts>, String> {
     let mut timeout = None;
     let mut input_raw: Option<String> = None;
     let mut input_delay = 0.0f64;
+    let mut no_vsock = false;
+    let mut is_run = false;
+    let mut run_user: Option<String> = None;
+    let mut run_cwd: Option<String> = None;
+    let mut run_env: Vec<String> = Vec::new();
+    let mut run_cmd: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -281,6 +305,22 @@ fn parse_args() -> Result<Option<CliOpts>, String> {
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(None);
+            }
+            "run" if !is_run => {
+                is_run = true;
+            }
+            "--" if is_run => {
+                run_cmd.extend_from_slice(&args[i + 1..]);
+                break;
+            }
+            "--user" if is_run => {
+                run_user = Some(next(&mut i, "--user")?);
+            }
+            "--cwd" if is_run => {
+                run_cwd = Some(next(&mut i, "--cwd")?);
+            }
+            "--env" if is_run => {
+                run_env.push(next(&mut i, "--env")?);
             }
             "--distro" => {
                 let v = next(&mut i, "--distro")?;
@@ -334,13 +374,36 @@ fn parse_args() -> Result<Option<CliOpts>, String> {
                     .parse()
                     .map_err(|_| format!("--input-delay: invalid seconds {v:?}"))?;
             }
-            "--no-jit" | "--no-net" | "--no-vsock" => {}
+            "--no-vsock" => {
+                no_vsock = true;
+            }
+            "--no-jit" | "--no-net" => {}
             other => {
                 return Err(format!("{other}: not supported by unkernel-native (N1)"));
             }
         }
         i += 1;
     }
+
+    let run = if is_run {
+        if no_vsock {
+            return Err("run: cannot combine `run` with --no-vsock".into());
+        }
+        if input_raw.is_some() {
+            return Err("run: --input is not supported with `run`".into());
+        }
+        if run_cmd.is_empty() {
+            return Err("run: expected `-- CMD [ARGS...]`".into());
+        }
+        Some(RunSpec {
+            cmd: run_cmd,
+            user: run_user,
+            cwd: run_cwd,
+            env: run_env,
+        })
+    } else {
+        None
+    };
 
     let input = match input_raw {
         Some(raw) => Some(parse_input_script(&raw, input_delay)?),
@@ -356,6 +419,8 @@ fn parse_args() -> Result<Option<CliOpts>, String> {
         size,
         timeout,
         input,
+        no_vsock,
+        run,
     }))
 }
 
@@ -661,11 +726,13 @@ fn main() {
             headroom: 0,
             cols: init_cols,
             rows: init_rows,
-            no_vsock: 0,
+            no_vsock: if opts.no_vsock { 1 } else { 0 },
         },
         jit: 0,
         on_end: Some(on_app_end),
         on_end_ctx: end_wr as isize as *mut c_void,
+        on_diag: None,
+        on_diag_ctx: ptr::null_mut(),
     };
 
     let mut err_buf = [0 as c_char; 512];
@@ -674,6 +741,10 @@ fn main() {
         let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }.to_string_lossy();
         eprintln!("[host] boot failed: {msg}");
         process::exit(1);
+    }
+
+    if let Some(run_spec) = opts.run {
+        run_command_mode(app, run_spec, timeout_at, sig_rd, sig_wr, end_rd, end_wr);
     }
 
     // Mode selection (cli.mjs:587): scripted beats TTY; else interactive if stdin is a TTY; else piped.
@@ -835,7 +906,7 @@ fn main() {
             let mut quit = false;
             let mut winch = false;
             for &b in &sb[..n] {
-                if b == b'Q' {
+                if b == b'I' || b == b'T' || b == b'H' {
                     quit = true;
                 } else if b == b'W' {
                     winch = true;
@@ -1017,6 +1088,525 @@ fn main() {
     } else {
         // Hard deadline D reached (guest unstopped, stdout stalled, or stderr stalled):
         // do NO blocking I/O and do NOT call un_app_free; _exit immediately.
+        unsafe { libc::_exit(latched_status) };
+    }
+}
+
+const CLI_OUT_QUEUE_CAP: usize = 256 * 1024;
+
+struct ByteQueueInner {
+    chunks: VecDeque<Vec<u8>>,
+    bytes: usize,
+    closed: bool,
+    aborted: bool,
+}
+
+struct ByteQueue {
+    mu: Mutex<ByteQueueInner>,
+    cv: Condvar,
+}
+
+impl ByteQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            mu: Mutex::new(ByteQueueInner {
+                chunks: VecDeque::new(),
+                bytes: 0,
+                closed: false,
+                aborted: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    /// Lossless backpressure: blocks when queued bytes exceed CLI_OUT_QUEUE_CAP
+    /// unless aborted (forced shutdown).
+    fn push(&self, chunk: Vec<u8>) -> bool {
+        if chunk.is_empty() {
+            return true;
+        }
+        let mut g = self.mu.lock().unwrap();
+        while !g.aborted && g.bytes > 0 && g.bytes.saturating_add(chunk.len()) > CLI_OUT_QUEUE_CAP {
+            g = self.cv.wait(g).unwrap();
+        }
+        if g.aborted || g.closed {
+            return false;
+        }
+        g.bytes += chunk.len();
+        g.chunks.push_back(chunk);
+        self.cv.notify_all();
+        true
+    }
+
+    fn pop(&self) -> Option<Vec<u8>> {
+        let mut g = self.mu.lock().unwrap();
+        loop {
+            if g.aborted {
+                return None;
+            }
+            if let Some(chunk) = g.chunks.pop_front() {
+                g.bytes -= chunk.len();
+                self.cv.notify_all();
+                return Some(chunk);
+            }
+            if g.closed {
+                return None;
+            }
+            g = self.cv.wait(g).unwrap();
+        }
+    }
+
+    /// Normal end: preserve all queued chunks for the writer thread to drain.
+    fn finish(&self) {
+        let mut g = self.mu.lock().unwrap();
+        g.closed = true;
+        self.cv.notify_all();
+    }
+
+    /// Forced shutdown: immediately unblock producer and writer.
+    fn abort(&self) {
+        let mut g = self.mu.lock().unwrap();
+        g.aborted = true;
+        g.chunks.clear();
+        g.bytes = 0;
+        self.cv.notify_all();
+    }
+}
+
+fn spawn_fd_writer(q: Arc<ByteQueue>, fd: c_int, done_wr: c_int) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut pipe_closed = false;
+        while let Some(chunk) = q.pop() {
+            if !pipe_closed {
+                if let Err(e) = write_all_fd(fd, &chunk) {
+                    if e == libc::EPIPE {
+                        pipe_closed = true;
+                    }
+                }
+            }
+        }
+        let b: u8 = b'D';
+        unsafe {
+            let _ = libc::write(done_wr, (&b as *const u8).cast::<c_void>(), 1);
+            libc::close(done_wr);
+        }
+    })
+}
+
+fn run_command_mode(
+    app: *mut UnApp,
+    spec: RunSpec,
+    timeout_at: Option<Instant>,
+    sig_rd: c_int,
+    sig_wr: c_int,
+    end_rd: c_int,
+    end_wr: c_int,
+) -> ! {
+    // Drain console in the background so the guest console buffer never stalls,
+    // keeping host stdout/stderr clean for CMD.
+    let (console_done_rd, console_done_wr) = make_pipe(true, true).unwrap_or_else(|e| {
+        eprintln!("[host] {e}");
+        unsafe { un_app_free(app) };
+        process::exit(1);
+    });
+    let app_addr = app as usize;
+    let console_thread = thread::spawn(move || {
+        let app_ptr = app_addr as *mut UnApp;
+        let mut buf = [0u8; 16384];
+        let mut ev: UnAppEvent = unsafe { std::mem::zeroed() };
+        loop {
+            let rc = unsafe { un_app_read(app_ptr, buf.as_mut_ptr(), buf.len(), -1, &mut ev) };
+            if rc != UN_APP_OK || ev.type_ == UN_APP_EV_EXIT {
+                break;
+            }
+        }
+        let b: u8 = b'C';
+        unsafe {
+            let _ = libc::write(console_done_wr, (&b as *const u8).cast::<c_void>(), 1);
+            libc::close(console_done_wr);
+        }
+    });
+
+    // Build C strings for un_app_spawn.
+    let to_cstr = |s: &str, label: &str| -> CString {
+        CString::new(s).unwrap_or_else(|_| {
+            eprintln!("[host] {label} contains NUL byte");
+            unsafe { un_app_stop(app) };
+            unsafe { libc::_exit(1) };
+        })
+    };
+    let file_c = to_cstr(&spec.cmd[0], "command");
+    let args_c: Vec<CString> = spec.cmd[1..].iter().map(|s| to_cstr(s, "arg")).collect();
+    let args_ptrs: Vec<*const c_char> = args_c.iter().map(|c| c.as_ptr()).collect();
+    let env_c: Vec<CString> = spec.env.iter().map(|s| to_cstr(s, "--env")).collect();
+    let env_ptrs: Vec<*const c_char> = env_c.iter().map(|c| c.as_ptr()).collect();
+    let cwd_c = spec.cwd.as_deref().map(|s| to_cstr(s, "--cwd"));
+    let user_c = spec.user.as_deref().map(|s| to_cstr(s, "--user"));
+
+    let spawn_tmo_ms: c_int = match timeout_at {
+        Some(t) => {
+            let now = Instant::now();
+            if now >= t {
+                eprintln!("[host] timed out before spawning command");
+                unsafe { un_app_stop(app) };
+                unsafe { libc::_exit(124) };
+            }
+            let ms = (t - now).as_millis();
+            ms.clamp(1, c_int::MAX as u128) as c_int
+        }
+        None => 30_000,
+    };
+
+    let scfg = UnAppSpawnConfig {
+        file: file_c.as_ptr(),
+        args: if args_ptrs.is_empty() { ptr::null() } else { args_ptrs.as_ptr() },
+        argc: args_ptrs.len(),
+        env: if env_ptrs.is_empty() { ptr::null() } else { env_ptrs.as_ptr() },
+        envc: env_ptrs.len(),
+        cwd: cwd_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+        user: user_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+        term: ptr::null(),
+        mode: UN_SPAWN_PIPES,
+        cols: 0,
+        rows: 0,
+        timeout_ms: spawn_tmo_ms,
+    };
+
+    let mut spawn_rc: c_int = 0;
+    let mut err_buf = [0 as c_char; 512];
+    let proc_ptr = unsafe { un_app_spawn(app, &scfg, &mut spawn_rc, err_buf.as_mut_ptr(), err_buf.len()) };
+    if proc_ptr.is_null() {
+        let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }.to_string_lossy();
+        let code = if spawn_rc == UN_APP_ETIMEDOUT && timeout_at.is_some() {
+            124
+        } else {
+            eprintln!("[host] spawn failed: {msg}");
+            1
+        };
+        unsafe { un_app_stop(app) };
+        let dl = Instant::now() + Duration::from_secs(2);
+        let mut guest_ended = false;
+        let mut console_done = false;
+        while (!guest_ended || !console_done) && Instant::now() < dl {
+            let mut pfds = [
+                libc::pollfd { fd: if guest_ended { -1 } else { end_rd }, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: if console_done { -1 } else { console_done_rd }, events: libc::POLLIN, revents: 0 },
+            ];
+            let _ = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_timeout_ms(Some(dl))) };
+            if !guest_ended && (pfds[0].revents & libc::POLLIN) != 0 {
+                let mut b = [0u8; 16];
+                let _ = drain_pipe_nonblock(end_rd, &mut b);
+                guest_ended = true;
+            }
+            if !console_done && (pfds[1].revents & libc::POLLIN) != 0 {
+                let mut b = [0u8; 16];
+                let _ = drain_pipe_nonblock(console_done_rd, &mut b);
+                console_done = true;
+            }
+            if !guest_ended && unsafe { un_app_ended(app, ptr::null_mut()) } != 0 {
+                guest_ended = true;
+            }
+        }
+        if guest_ended && console_done {
+            let _ = console_thread.join();
+            unsafe { un_app_free(app) };
+            process::exit(code);
+        }
+        unsafe { libc::_exit(code) };
+    }
+
+    let (proc_done_rd, proc_done_wr) = make_pipe(true, true).unwrap();
+    let (stdin_stop_rd, stdin_stop_wr) = make_pipe(true, true).unwrap();
+    let (stdin_done_rd, stdin_done_wr) = make_pipe(true, true).unwrap();
+    let (stdout_done_rd, stdout_done_wr) = make_pipe(true, true).unwrap();
+    let (stderr_done_rd, stderr_done_wr) = make_pipe(true, true).unwrap();
+
+    let stdout_q = ByteQueue::new();
+    let stderr_q = ByteQueue::new();
+    let stdout_thread = spawn_fd_writer(Arc::clone(&stdout_q), libc::STDOUT_FILENO, stdout_done_wr);
+    let stderr_thread = spawn_fd_writer(Arc::clone(&stderr_q), libc::STDERR_FILENO, stderr_done_wr);
+
+    let proc_status = Arc::new(AtomicI32::new(255));
+    let proc_status_t = Arc::clone(&proc_status);
+    let stdout_q_t = Arc::clone(&stdout_q);
+    let stderr_q_t = Arc::clone(&stderr_q);
+    let proc_addr = proc_ptr as usize;
+    let proc_out_thread = thread::spawn(move || {
+        let p = proc_addr as *mut UnAppProc;
+        let mut buf = [0u8; 16384];
+        let mut ev: UnAppProcEvent = unsafe { std::mem::zeroed() };
+        loop {
+            let rc = unsafe { un_app_proc_read(p, buf.as_mut_ptr(), buf.len(), -1, &mut ev) };
+            if rc != UN_APP_OK {
+                proc_status_t.store(255, Ordering::SeqCst);
+                break;
+            }
+            match ev.type_ {
+                UN_PROC_EV_STDOUT => {
+                    if ev.len > 0 && !stdout_q_t.push(buf[..ev.len].to_vec()) {
+                        break;
+                    }
+                }
+                UN_PROC_EV_STDERR => {
+                    if ev.len > 0 && !stderr_q_t.push(buf[..ev.len].to_vec()) {
+                        break;
+                    }
+                }
+                UN_PROC_EV_EXIT => {
+                    proc_status_t.store(ev.status, Ordering::SeqCst);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        // Normal EXIT preserves all queued output for stdout_thread / stderr_thread.
+        stdout_q_t.finish();
+        stderr_q_t.finish();
+        let b: u8 = b'P';
+        unsafe {
+            let _ = libc::write(proc_done_wr, (&b as *const u8).cast::<c_void>(), 1);
+            libc::close(proc_done_wr);
+        }
+    });
+
+    let stdin_thread = thread::spawn(move || {
+        let p = proc_addr as *mut UnAppProc;
+        let mut ib = [0u8; 4096];
+        loop {
+            let mut pfds = [
+                libc::pollfd { fd: stdin_stop_rd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 },
+            ];
+            let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+            if prc < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == libc::EINTR {
+                    continue;
+                }
+                break;
+            }
+            if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                break;
+            }
+            if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                let n = unsafe { libc::read(libc::STDIN_FILENO, ib.as_mut_ptr().cast::<c_void>(), ib.len()) };
+                if n > 0 {
+                    let mut written = 0usize;
+                    let wrc = unsafe {
+                        un_app_proc_write(p, ib.as_ptr(), n as usize, -1, &mut written)
+                    };
+                    if wrc != UN_APP_OK {
+                        break;
+                    }
+                } else if n == 0 {
+                    let _ = unsafe { un_app_proc_close_stdin(p) };
+                    break;
+                } else {
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if err == libc::EINTR || err == libc::EAGAIN {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        let b: u8 = b'I';
+        unsafe {
+            let _ = libc::write(stdin_done_wr, (&b as *const u8).cast::<c_void>(), 1);
+            libc::close(stdin_done_wr);
+        }
+    });
+
+    enum RunWin {
+        ProcExit,
+        Timeout,
+        Signal,
+        GuestEnded,
+    }
+
+    let mut guest_ended = false;
+    let mut proc_done = false;
+    let mut sig_forwarded = false;
+
+    let (win, latched_status, deadline) = loop {
+        if let Some(t_at) = timeout_at {
+            if Instant::now() >= t_at {
+                // Controller NEVER blocks: cancel proc first (non-blocking).
+                unsafe { un_app_proc_cancel(proc_ptr) };
+                break (RunWin::Timeout, 124, t_at + Duration::from_secs(2));
+            }
+        }
+
+        let mut pfds = [
+            libc::pollfd { fd: sig_rd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: end_rd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: proc_done_rd, events: libc::POLLIN, revents: 0 },
+        ];
+        let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 3, poll_timeout_ms(timeout_at)) };
+        if prc < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::EINTR {
+                continue;
+            }
+        }
+
+        if (pfds[2].revents & libc::POLLIN) != 0 {
+            let mut b = [0u8; 16];
+            let _ = drain_pipe_nonblock(proc_done_rd, &mut b);
+            proc_done = true;
+            let st = proc_status.load(Ordering::SeqCst);
+            break (RunWin::ProcExit, st, Instant::now() + Duration::from_secs(2));
+        }
+
+        if (pfds[0].revents & libc::POLLIN) != 0 {
+            let mut sb = [0u8; 64];
+            let n = drain_pipe_nonblock(sig_rd, &mut sb);
+            let mut force_quit_status: Option<i32> = None;
+            for &b in &sb[..n] {
+                if b == b'H' {
+                    force_quit_status = Some(128 + libc::SIGHUP);
+                } else if b == b'I' || b == b'T' {
+                    if sig_forwarded {
+                        let sig = if b == b'I' { libc::SIGINT } else { libc::SIGTERM };
+                        force_quit_status = Some(128 + sig);
+                    } else {
+                        sig_forwarded = true;
+                        let sig_name: &[u8] = if b == b'I' { b"INT\0" } else { b"TERM\0" };
+                        unsafe {
+                            let _ = un_app_proc_kill(proc_ptr, sig_name.as_ptr().cast::<c_char>(), 0);
+                        }
+                    }
+                }
+            }
+            if let Some(st) = force_quit_status {
+                unsafe { un_app_proc_cancel(proc_ptr) };
+                break (RunWin::Signal, st, Instant::now() + Duration::from_secs(2));
+            }
+        }
+
+        if (pfds[1].revents & libc::POLLIN) != 0 {
+            let mut b = [0u8; 16];
+            let _ = drain_pipe_nonblock(end_rd, &mut b);
+            guest_ended = true;
+            break (RunWin::GuestEnded, 255, Instant::now() + Duration::from_secs(2));
+        }
+    };
+
+    // Abort output queues ONLY on Timeout/Signal; on ProcExit and GuestEnded
+    // preserve already-queued stdout/stderr and let the writers drain until D.
+    let forced = matches!(win, RunWin::Timeout | RunWin::Signal);
+    if forced {
+        stdout_q.abort();
+        stderr_q.abort();
+    }
+
+    // Always stop stdin_thread and cancel proc (even on normal EXIT, in case
+    // stdin_thread is blocked in un_app_proc_write on peer credit).
+    unsafe {
+        let b: u8 = b'S';
+        let _ = libc::write(stdin_stop_wr, (&b as *const u8).cast::<c_void>(), 1);
+        un_app_proc_cancel(proc_ptr);
+    }
+
+    // Step 1: wait for stdin_thread and proc_out_thread before un_app_proc_free.
+    let mut stdin_done = false;
+    while (!stdin_done || !proc_done) && Instant::now() < deadline {
+        let mut pfds = [
+            libc::pollfd { fd: if stdin_done { -1 } else { stdin_done_rd }, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: if proc_done { -1 } else { proc_done_rd }, events: libc::POLLIN, revents: 0 },
+        ];
+        let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_timeout_ms(Some(deadline))) };
+        if prc < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::EINTR {
+                continue;
+            }
+        }
+        if !stdin_done && (pfds[0].revents & libc::POLLIN) != 0 {
+            let mut b = [0u8; 16];
+            let _ = drain_pipe_nonblock(stdin_done_rd, &mut b);
+            stdin_done = true;
+        }
+        if !proc_done && (pfds[1].revents & libc::POLLIN) != 0 {
+            let mut b = [0u8; 16];
+            let _ = drain_pipe_nonblock(proc_done_rd, &mut b);
+            proc_done = true;
+        }
+    }
+
+    if stdin_done && proc_done {
+        let _ = stdin_thread.join();
+        let _ = proc_out_thread.join();
+        unsafe { un_app_proc_free(proc_ptr) };
+    } else {
+        unsafe { libc::_exit(latched_status) };
+    }
+
+    // Step 2: stop guest and wait for guest end + console/stdout/stderr drains until D.
+    unsafe { un_app_stop(app) };
+    let mut console_done = false;
+    let mut stdout_done = false;
+    let mut stderr_done = false;
+    while (!guest_ended || !console_done || !stdout_done || !stderr_done) && Instant::now() < deadline {
+        let mut pfds = [
+            libc::pollfd { fd: if guest_ended { -1 } else { end_rd }, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: if console_done { -1 } else { console_done_rd }, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: if stdout_done { -1 } else { stdout_done_rd }, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: if stderr_done { -1 } else { stderr_done_rd }, events: libc::POLLIN, revents: 0 },
+        ];
+        let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 4, poll_timeout_ms(Some(deadline))) };
+        if prc < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::EINTR {
+                continue;
+            }
+        }
+        if !guest_ended && (pfds[0].revents & libc::POLLIN) != 0 {
+            let mut b = [0u8; 16];
+            let _ = drain_pipe_nonblock(end_rd, &mut b);
+            guest_ended = true;
+        }
+        if !console_done && (pfds[1].revents & libc::POLLIN) != 0 {
+            let mut b = [0u8; 16];
+            let _ = drain_pipe_nonblock(console_done_rd, &mut b);
+            console_done = true;
+        }
+        if !stdout_done && (pfds[2].revents & libc::POLLIN) != 0 {
+            let mut b = [0u8; 16];
+            let _ = drain_pipe_nonblock(stdout_done_rd, &mut b);
+            stdout_done = true;
+        }
+        if !stderr_done && (pfds[3].revents & libc::POLLIN) != 0 {
+            let mut b = [0u8; 16];
+            let _ = drain_pipe_nonblock(stderr_done_rd, &mut b);
+            stderr_done = true;
+        }
+        if !guest_ended && unsafe { un_app_ended(app, ptr::null_mut()) } != 0 {
+            guest_ended = true;
+        }
+    }
+
+    if guest_ended && console_done && stdout_done && stderr_done {
+        let _ = console_thread.join();
+        let _ = stdout_thread.join();
+        let _ = stderr_thread.join();
+        unsafe {
+            un_app_free(app);
+            libc::close(end_wr);
+            libc::close(end_rd);
+            libc::close(console_done_rd);
+            libc::close(proc_done_rd);
+            libc::close(stdin_stop_rd);
+            libc::close(stdin_stop_wr);
+            libc::close(stdin_done_rd);
+            libc::close(stdout_done_rd);
+            libc::close(stderr_done_rd);
+            SIG_PIPE_WR.store(-1, Ordering::SeqCst);
+            libc::close(sig_wr);
+            libc::close(sig_rd);
+        }
+        process::exit(latched_status);
+    } else {
         unsafe { libc::_exit(latched_status) };
     }
 }
