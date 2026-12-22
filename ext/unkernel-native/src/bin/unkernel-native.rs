@@ -1461,13 +1461,14 @@ fn run_command_mode(
         if (pfds[0].revents & libc::POLLIN) != 0 {
             let mut sb = [0u8; 64];
             let n = drain_pipe_nonblock(sig_rd, &mut sb);
-            let mut force_quit = false;
+            let mut force_quit_status: Option<i32> = None;
             for &b in &sb[..n] {
                 if b == b'H' {
-                    force_quit = true;
+                    force_quit_status = Some(128 + libc::SIGHUP);
                 } else if b == b'I' || b == b'T' {
                     if sig_forwarded {
-                        force_quit = true;
+                        let sig = if b == b'I' { libc::SIGINT } else { libc::SIGTERM };
+                        force_quit_status = Some(128 + sig);
                     } else {
                         sig_forwarded = true;
                         let sig_name: &[u8] = if b == b'I' { b"INT\0" } else { b"TERM\0" };
@@ -1477,9 +1478,9 @@ fn run_command_mode(
                     }
                 }
             }
-            if force_quit {
+            if let Some(st) = force_quit_status {
                 unsafe { un_app_proc_cancel(proc_ptr) };
-                break (RunWin::Signal, 130, Instant::now() + Duration::from_secs(2));
+                break (RunWin::Signal, st, Instant::now() + Duration::from_secs(2));
             }
         }
 
@@ -1491,9 +1492,9 @@ fn run_command_mode(
         }
     };
 
-    // Abort output queues ONLY on forced shutdown (NEVER on normal ProcExit so
-    // queued stdout/stderr are preserved for draining until deadline D).
-    let forced = !matches!(win, RunWin::ProcExit);
+    // Abort output queues ONLY on Timeout/Signal; on ProcExit and GuestEnded
+    // preserve already-queued stdout/stderr and let the writers drain until D.
+    let forced = matches!(win, RunWin::Timeout | RunWin::Signal);
     if forced {
         stdout_q.abort();
         stderr_q.abort();

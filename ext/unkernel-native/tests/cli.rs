@@ -583,6 +583,25 @@ fn run_subcommand_stdin_left_open_and_stalled_pipes() {
         let elapsed = t0.elapsed();
         unsafe { libc::close(rd) };
         assert_eq!(st.code(), Some(7), "expected exit 7 via D + _exit, elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_secs(10), "prefilled stdout exit 7 took too long: {elapsed:?}");
+    }
+
+    // 2b. Guest ends mid-command (`poweroff -f`): queued stdout ("bye\n") is preserved
+    //     and drained before exit (not discarded by aborting output queues).
+    {
+        let child = ChildGuard::new(
+            Command::new(bin())
+                .args(["run", "--user", "root", "--", "sh", "-c", "echo bye; poweroff -f"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let (st, out, err) =
+            child.wait_output_deadline(Duration::from_secs(30), "run guest ended preserves output");
+        assert_eq!(st.code(), Some(255), "out={out:?} err={err:?}");
+        assert!(out.contains("bye\n"), "queued output before guest halt was lost: out={out:?}");
     }
 
     // 3. Output far beyond 256 KiB queue + pipe capacity (2 MiB) with unread stdout + --timeout 2
