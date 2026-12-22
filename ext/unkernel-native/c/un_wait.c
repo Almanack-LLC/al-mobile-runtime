@@ -473,6 +473,37 @@ uint32_t un_poll_oneoff(
         return UN_WASI_ESUCCESS;
     }
 
+    /* If the fast-path host timer fired and queued work for the guest, return
+     * immediately as UN_WAKE_IO instead of blocking until a long guest clock. */
+    if (fast_fired) {
+        uint64_t now_fast = un_monotonic_ns();
+        pthread_mutex_lock(&st->mu);
+        if (st->ending) {
+            int reason = st->end_reason;
+            uint32_t code = st->exit_code;
+            pthread_mutex_unlock(&st->mu);
+            if (subs != stack_subs) free(subs);
+            if (evs != stack_evs) free(evs);
+            transfer_end(reason, code);
+        }
+        st->stats.idles++;
+        uint64_t wid = ++st->next_wait_id;
+        st->current_wait.id = wid;
+        st->current_wait.deadline_ns = UINT64_MAX;
+        st->current_wait.started_ns = now_fast;
+        st->current_wait.ended_ns = 0;
+        st->current_wait.cause = UN_WAKE_NONE;
+        finish_wait(st, wid, UN_WAKE_IO);
+        stdin_q = st->stdin_queued;
+        pthread_mutex_unlock(&st->mu);
+
+        ready_n = eval_ready(subs, nsubs, stdin_q, evs);
+        write_events(mem, out, nevents, evs, ready_n);
+        if (subs != stack_subs) free(subs);
+        if (evs != stack_evs) free(evs);
+        return UN_WASI_ESUCCESS;
+    }
+
     /* Compute earliest monotonic deadline across clock subscriptions for
      * wait observation. */
     uint64_t obs_started = un_monotonic_ns();
@@ -566,14 +597,10 @@ uint32_t un_poll_oneoff(
                     finish_wait(st, wid, UN_WAKE_IO);
                     break;
                 }
-                /* tick did not enqueue work: recheck predicates / eval_ready. */
-                if (st->ending
-                    || st->pending_input > 0
-                    || st->pending_io > 0
-                    || st->pending_wakeup > 0) {
-                    continue;
-                }
-                host_deadline = UINT64_MAX;
+                /* tick did not enqueue work: re-query next_ns on the next
+                 * iteration so another connection's later timer is not lost
+                 * (and an equal ready clock still returns via eval_ready). */
+                continue;
             } else {
                 host_rem_ns = host_deadline - mono_now;
             }

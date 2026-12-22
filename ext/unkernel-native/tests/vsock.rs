@@ -888,6 +888,110 @@ fn equal_deadline_and_fast_path_expired_clock_run_host_timer() {
     assert_eq!(ctx.drains.load(Ordering::SeqCst), drains_before + 1, "fast-path tick must fold IRQ");
     assert_eq!(u32::from_le_bytes(mem[nev_off..nev_off + 4].try_into().unwrap()), 1);
 
+    // (d) Fast path: due timer (fired=1) + long (10 s) guest clock -> returns immediately
+    // with 0 events and IRQ folded (does NOT block for 10 s).
+    let drains_d = ctx.drains.load(Ordering::SeqCst);
+    *ctx.next_ns.lock().unwrap() = 1; // already due
+    ctx.return_fired.store(true, Ordering::SeqCst);
+    mem[sub_off + 24..sub_off + 32].copy_from_slice(&(10_000_000_000u64).to_le_bytes()); // 10 s relative
+    mem[sub_off + 40..sub_off + 42].copy_from_slice(&0u16.to_le_bytes()); // relative
+    let t_d = Instant::now();
+    let rc_d = unsafe {
+        un_poll_oneoff(st, mem.as_mut_ptr(), mem.len(), sub_off as u32, out_off as u32, 1, nev_off as u32)
+    };
+    assert_eq!(rc_d, 0);
+    assert!(t_d.elapsed() < Duration::from_secs(1), "due timer + 10 s clock must return immediately");
+    assert_eq!(ctx.ticks.load(Ordering::SeqCst), 4);
+    assert_eq!(ctx.drains.load(Ordering::SeqCst), drains_d + 1, "fast-path tick must fold IRQ");
+    assert_eq!(u32::from_le_bytes(mem[nev_off..nev_off + 4].try_into().unwrap()), 0);
+
+    unsafe { un_wait_free(st) };
+}
+
+#[test]
+fn non_firing_host_timer_re_queries_later_timer_in_loop() {
+    struct TwoTimers {
+        // (deadline_ns, fires_packet)
+        timers: Mutex<Vec<(u64, bool)>>,
+        ticks: AtomicUsize,
+    }
+    unsafe extern "C" fn next_cb(ctx: *mut c_void) -> u64 {
+        let c = unsafe { &*(ctx as *const TwoTimers) };
+        let g = c.timers.lock().unwrap();
+        g.iter().map(|(d, _)| *d).min().unwrap_or(u64::MAX)
+    }
+    unsafe extern "C" fn tick_cb(ctx: *mut c_void, now_ns: u64) -> c_int {
+        let c = unsafe { &*(ctx as *const TwoTimers) };
+        let mut g = c.timers.lock().unwrap();
+        let mut fired = 0;
+        g.retain(|(d, f)| {
+            if now_ns >= *d {
+                c.ticks.fetch_add(1, Ordering::SeqCst);
+                if *f {
+                    fired = 1;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        fired
+    }
+
+    let st = unsafe { un_wait_new() };
+    assert!(!st.is_null());
+    let now = unsafe { un_monotonic_ns() };
+    // Timer 1: due in 15 ms, returns 0 (non-firing).
+    // Timer 2: due in 65 ms (50 ms later), returns 1 (firing).
+    let ctx = Box::new(TwoTimers {
+        timers: Mutex::new(vec![(now + 15_000_000, false), (now + 65_000_000, true)]),
+        ticks: AtomicUsize::new(0),
+    });
+    let ctx_ptr = &*ctx as *const TwoTimers as *mut c_void;
+    unsafe { un_wait_set_timer_cb(st, Some(next_cb), Some(tick_cb), ctx_ptr) };
+
+    let mut mem = vec![0u8; 256];
+    let sub_off = 0usize;
+    let out_off = 64usize;
+    let nev_off = 128usize;
+    mem[sub_off..sub_off + 8].copy_from_slice(&202u64.to_le_bytes());
+    mem[sub_off + 8] = 0; // CLOCK
+    mem[sub_off + 16..sub_off + 20].copy_from_slice(&1u32.to_le_bytes()); // MONOTONIC
+    mem[sub_off + 24..sub_off + 32].copy_from_slice(&(10_000_000_000u64).to_le_bytes()); // 10 s relative
+
+    let st_addr = st as usize;
+    let watch_t = thread::spawn(move || {
+        let st_p = st_addr as *mut UnWaitState;
+        let dl = Instant::now() + Duration::from_secs(2);
+        let mut rec = UnWaitRecord::default();
+        loop {
+            unsafe { un_wait_current(st_p, &mut rec) };
+            if rec.id != 0 {
+                let _ = unsafe { un_wait_watch(st_p, rec.id) };
+                return rec.id;
+            }
+            if Instant::now() >= dl {
+                return 0;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+
+    let t0 = Instant::now();
+    let rc = unsafe {
+        un_poll_oneoff(st, mem.as_mut_ptr(), mem.len(), sub_off as u32, out_off as u32, 1, nev_off as u32)
+    };
+    let elapsed = t0.elapsed();
+    let wid = watch_t.join().unwrap();
+
+    assert_eq!(rc, 0);
+    assert!(elapsed < Duration::from_secs(2), "second timer at ~65 ms must wake 10 s poll: {elapsed:?}");
+    assert_eq!(ctx.ticks.load(Ordering::SeqCst), 2, "both timers must have been ticked");
+    assert_ne!(wid, 0);
+    let mut w = UnWaitRecord::default();
+    assert_eq!(unsafe { un_wait_watched(st, wid, &mut w) }, 1);
+    assert_eq!(w.cause, UN_WAKE_IO);
+
     unsafe { un_wait_free(st) };
 }
 
