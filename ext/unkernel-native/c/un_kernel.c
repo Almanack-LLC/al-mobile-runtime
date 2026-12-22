@@ -88,6 +88,34 @@ static void serial_raise(void* ctx) {
     un_kernel_raise(ctx, UN_IRQ_SERIAL);
 }
 
+static void vsock_raise(void* ctx) {
+    un_kernel_raise(ctx, UN_IRQ_VSOCK);
+}
+
+static void vsock_timer_update(void* ctx) {
+    UnKernel* k = ctx;
+    if (k == NULL || atomic_load(&k->ended)) return;
+    if (k->wait != NULL) un_wait_post_timer_update(k->wait);
+}
+
+static uint64_t vsock_next_timer(void* ctx) {
+    UnKernel* k = ctx;
+    if (k == NULL || k->vsock == NULL || atomic_load(&k->ended)) return UINT64_MAX;
+    return un_vsock_next_timer_ns(k->vsock);
+}
+
+static int vsock_tick(void* ctx, uint64_t now_ns) {
+    UnKernel* k = ctx;
+    if (k == NULL || k->vsock == NULL || atomic_load(&k->ended)) return 0;
+    int fired = un_vsock_tick(k->vsock, now_ns);
+    if (fired) {
+        /* Set UN_IRQ_VSOCK directly without un_wait_post_wakeup so poll_oneoff
+         * records UN_WAKE_IO rather than UN_WAKE_HOST. */
+        atomic_fetch_or_explicit(&k->irq_pending, UN_IRQ_VSOCK, memory_order_release);
+    }
+    return fired;
+}
+
 /* ---- create ----------------------------------------------------------- */
 
 UnKernel* un_kernel_create(const UnKernelConfig* cfg_in, char* err, size_t err_len) {
@@ -156,7 +184,8 @@ UnKernel* un_kernel_create(const UnKernelConfig* cfg_in, char* err, size_t err_l
     k->wasi = k->wait ? un_wasi_new(k->boot.cmdline, k->wait) : NULL;
     k->block = un_block_new();
     k->serial = un_serial_new(0, serial_raise, k, NULL, NULL); /* no ports in N1 */
-    if (k->wait == NULL || k->wasi == NULL || k->block == NULL || k->serial == NULL) {
+    k->vsock = un_vsock_new(!cfg.no_vsock, 0, vsock_raise, vsock_timer_update, k);
+    if (k->wait == NULL || k->wasi == NULL || k->block == NULL || k->serial == NULL || k->vsock == NULL) {
         errf(err, err_len, "cannot allocate the kernel's hosts");
         goto fail;
     }
@@ -203,6 +232,7 @@ UnKernel* un_kernel_create(const UnKernelConfig* cfg_in, char* err, size_t err_l
     }
 
     un_wait_set_drain_cb(k->wait, drain_fold, k);
+    un_wait_set_timer_cb(k->wait, vsock_next_timer, vsock_tick, k);
     k->guest = un_guest_new(cfg.stack_size, cfg.headroom, &k->instance.common.stackLimit, ret_from_fork_entry, k);
     if (k->guest == NULL) {
         errf(err, err_len, "cannot set up the guest's fibers");
@@ -237,6 +267,7 @@ int un_kernel_boot(UnKernel* k, UnKernelResult* r) {
     k->booted = 1;
     int reason = un_guest_run(k->guest, boot_entry, k);
     atomic_store(&k->ended, 1);
+    if (k->vsock != NULL) un_vsock_shutdown(k->vsock);
     r->reason = reason;
 
     if (reason == UN_PROC_EXIT) {
@@ -339,8 +370,17 @@ void un_kernel_request_end(UnKernel* k) {
     if (k != NULL && k->wait != NULL) un_wait_request_end(k->wait, UN_HOST_STOP);
 }
 
+UnVsock* un_kernel_vsock(UnKernel* k) {
+    return k ? k->vsock : NULL;
+}
+
 void un_kernel_free(UnKernel* k) {
     if (k == NULL) return;
+    if (k->vsock != NULL) {
+        un_vsock_detach_callbacks(k->vsock);
+        un_vsock_shutdown(k->vsock);
+        un_vsock_release(k->vsock);
+    }
     un_guest_free(k->guest);
     un_serial_free(k->serial);
     un_block_free(k->block);

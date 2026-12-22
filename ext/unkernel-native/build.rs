@@ -143,6 +143,7 @@ fn main() {
         .file(manifest.join("c/un_wait.c"))
         .file(manifest.join("c/un_wasi.c"))
         .file(manifest.join("c/un_serial.c"))
+        .file(manifest.join("c/un_vsock.c"))
         .file(manifest.join("c/un_boot_assets.c"))
         .file(manifest.join("c/un_block.c"))
         .file(manifest.join("c/un_kernel.c"))

@@ -26,6 +26,7 @@ fn default_cfg(distro: &CString) -> UnAppConfig {
             headroom: 0,
             cols: 80,
             rows: 24,
+            no_vsock: 0,
         },
         jit: 0,
         on_end: None,

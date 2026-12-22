@@ -43,6 +43,8 @@ enum {
 typedef struct UnWaitState UnWaitState;
 
 typedef void (*un_drain_fn)(void* ctx);
+typedef uint64_t (*un_timer_next_fn)(void* ctx);
+typedef int (*un_timer_tick_fn)(void* ctx, uint64_t now_ns);
 
 typedef struct UnWaitStats {
     uint64_t idles;
@@ -80,6 +82,21 @@ int un_wait_watched(UnWaitState* st, uint64_t id, UnWaitRecord* out);
 /* Optional hook invoked on the kernel thread whenever queues are drained
  * (on sched_yield and on wakeup from poll_oneoff). */
 void un_wait_set_drain_cb(UnWaitState* st, un_drain_fn cb, void* ctx);
+
+/* Optional host-timer hook invoked on the kernel thread OUTSIDE st->mu so
+ * poll_oneoff can sleep until min(guest_deadline, host_deadline) and fire
+ * host timers (e.g. vsock credit retry / close timeout) while the guest is
+ * idle. tick_fn returns non-zero if it queued work for the guest (recorded as
+ * UN_WAKE_IO without posting UN_WAKE_HOST). */
+void un_wait_set_timer_cb(
+    UnWaitState* st,
+    un_timer_next_fn next_fn,
+    un_timer_tick_fn tick_fn,
+    void* ctx
+);
+/* Wakes a sleeping poll_oneoff to recompute host_deadline without setting
+ * pending_wakeup (preserves UN_WAKE_IO / UN_WAKE_DEADLINE classification). */
+void un_wait_post_timer_update(UnWaitState* st);
 
 /* Thread-safe notifications from I/O or app threads. */
 void un_wait_post_io(UnWaitState* st);

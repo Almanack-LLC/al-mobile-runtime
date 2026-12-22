@@ -28,6 +28,10 @@ struct UnWaitState {
     UnWaitStats stats;
     un_drain_fn drain_cb;
     void* drain_ctx;
+    un_timer_next_fn timer_next_cb;
+    un_timer_tick_fn timer_tick_cb;
+    void* timer_ctx;
+    uint64_t timer_gen;
     uint64_t next_wait_id;
     UnWaitRecord current_wait;
     uint64_t watch_id;
@@ -146,6 +150,30 @@ void un_wait_set_drain_cb(UnWaitState* st, un_drain_fn cb, void* ctx) {
     pthread_mutex_lock(&st->mu);
     st->drain_cb = cb;
     st->drain_ctx = ctx;
+    pthread_mutex_unlock(&st->mu);
+}
+
+void un_wait_set_timer_cb(
+    UnWaitState* st,
+    un_timer_next_fn next_fn,
+    un_timer_tick_fn tick_fn,
+    void* ctx
+) {
+    if (st == NULL) return;
+    pthread_mutex_lock(&st->mu);
+    st->timer_next_cb = next_fn;
+    st->timer_tick_cb = tick_fn;
+    st->timer_ctx = ctx;
+    st->timer_gen++;
+    pthread_cond_signal(&st->cv);
+    pthread_mutex_unlock(&st->mu);
+}
+
+void un_wait_post_timer_update(UnWaitState* st) {
+    if (st == NULL) return;
+    pthread_mutex_lock(&st->mu);
+    st->timer_gen++;
+    pthread_cond_signal(&st->cv);
     pthread_mutex_unlock(&st->mu);
 }
 
@@ -341,6 +369,23 @@ static int range_ok(size_t mem_size, uint32_t off, size_t len) {
     return (size_t)off <= mem_size && len <= mem_size - (size_t)off;
 }
 
+/* Queries and fires a due host timer outside st->mu so a guest repeatedly
+ * polling already-ready clocks cannot starve host timers (e.g. vsock). */
+static int run_due_host_timers(UnWaitState* st) {
+    pthread_mutex_lock(&st->mu);
+    un_timer_next_fn tnext = st->timer_next_cb;
+    un_timer_tick_fn ttick = st->timer_tick_cb;
+    void* tctx = st->timer_ctx;
+    pthread_mutex_unlock(&st->mu);
+    if (tnext == NULL || ttick == NULL) return 0;
+
+    uint64_t next_ns = tnext(tctx);
+    if (next_ns == UINT64_MAX) return 0;
+    uint64_t now = un_monotonic_ns();
+    if (now < next_ns) return 0;
+    return ttick(tctx, now) != 0 ? 1 : 0;
+}
+
 uint32_t un_poll_oneoff(
     UnWaitState* st,
     uint8_t* mem,
@@ -406,9 +451,53 @@ uint32_t un_poll_oneoff(
         }
     }
 
+    /* Run any already-due host timer BEFORE the fast path so a guest polling
+     * 0-timeout / already-expired clocks cannot starve host timers. */
+    int fast_fired = run_due_host_timers(st);
+    if (fast_fired) {
+        pthread_mutex_lock(&st->mu);
+        st->stats.io_drained++;
+        un_drain_fn fcb = st->drain_cb;
+        void* fctx = st->drain_ctx;
+        stdin_q = st->stdin_queued;
+        pthread_mutex_unlock(&st->mu);
+        if (fcb != NULL) fcb(fctx);
+    }
+
     /* Fast path: if any subscription is already ready, return at once. */
     size_t ready_n = eval_ready(subs, nsubs, stdin_q, evs);
     if (ready_n > 0) {
+        write_events(mem, out, nevents, evs, ready_n);
+        if (subs != stack_subs) free(subs);
+        if (evs != stack_evs) free(evs);
+        return UN_WASI_ESUCCESS;
+    }
+
+    /* If the fast-path host timer fired and queued work for the guest, return
+     * immediately as UN_WAKE_IO instead of blocking until a long guest clock. */
+    if (fast_fired) {
+        uint64_t now_fast = un_monotonic_ns();
+        pthread_mutex_lock(&st->mu);
+        if (st->ending) {
+            int reason = st->end_reason;
+            uint32_t code = st->exit_code;
+            pthread_mutex_unlock(&st->mu);
+            if (subs != stack_subs) free(subs);
+            if (evs != stack_evs) free(evs);
+            transfer_end(reason, code);
+        }
+        st->stats.idles++;
+        uint64_t wid = ++st->next_wait_id;
+        st->current_wait.id = wid;
+        st->current_wait.deadline_ns = UINT64_MAX;
+        st->current_wait.started_ns = now_fast;
+        st->current_wait.ended_ns = 0;
+        st->current_wait.cause = UN_WAKE_NONE;
+        finish_wait(st, wid, UN_WAKE_IO);
+        stdin_q = st->stdin_queued;
+        pthread_mutex_unlock(&st->mu);
+
+        ready_n = eval_ready(subs, nsubs, stdin_q, evs);
         write_events(mem, out, nevents, evs, ready_n);
         if (subs != stack_subs) free(subs);
         if (evs != stack_evs) free(evs);
@@ -466,6 +555,57 @@ uint32_t un_poll_oneoff(
             finish_wait(st, wid, cause);
             break;
         }
+        /* Query and tick due host timer OUTSIDE st->mu BEFORE eval_ready so
+         * equal guest/host deadlines and ready clocks cannot starve ticks,
+         * while preserving lock order (vsock->mu -> wait->mu). */
+        stdin_q = st->stdin_queued;
+        uint64_t host_deadline = UINT64_MAX;
+        un_timer_next_fn tnext = st->timer_next_cb;
+        un_timer_tick_fn ttick = st->timer_tick_cb;
+        void* tctx = st->timer_ctx;
+        if (tnext != NULL) {
+            uint64_t gen = st->timer_gen;
+            pthread_mutex_unlock(&st->mu);
+            host_deadline = tnext(tctx);
+            pthread_mutex_lock(&st->mu);
+            if (st->ending
+                || st->pending_input > 0
+                || st->pending_io > 0
+                || st->pending_wakeup > 0
+                || st->timer_gen != gen
+                || (st->stdin_queued > 0 && st->stdin_queued != stdin_q)) {
+                continue;
+            }
+        }
+
+        uint64_t host_rem_ns = UINT64_MAX;
+        if (host_deadline != UINT64_MAX) {
+            uint64_t mono_now = un_monotonic_ns();
+            if (mono_now >= host_deadline) {
+                int fired = 0;
+                if (ttick != NULL) {
+                    pthread_mutex_unlock(&st->mu);
+                    fired = ttick(tctx, mono_now);
+                    pthread_mutex_lock(&st->mu);
+                }
+                if (fired != 0) {
+                    if (st->ending || st->pending_input > 0 || st->pending_wakeup > 0) {
+                        continue;
+                    }
+                    st->stats.io_drained++;
+                    stdin_q = st->stdin_queued;
+                    finish_wait(st, wid, UN_WAKE_IO);
+                    break;
+                }
+                /* tick did not enqueue work: re-query next_ns on the next
+                 * iteration so another connection's later timer is not lost
+                 * (and an equal ready clock still returns via eval_ready). */
+                continue;
+            } else {
+                host_rem_ns = host_deadline - mono_now;
+            }
+        }
+
         stdin_q = st->stdin_queued;
         size_t rn = eval_ready(subs, nsubs, stdin_q, evs);
         if (rn > 0) {
@@ -481,21 +621,23 @@ uint32_t un_poll_oneoff(
         }
 
         int has_clock = 0;
-        uint64_t min_wait_ns = UINT64_MAX;
+        uint64_t guest_rem_ns = UINT64_MAX;
         for (uint32_t i = 0; i < nsubs; i++) {
             if (subs[i].tag == UN_WASI_EVENTTYPE_CLOCK) {
                 has_clock = 1;
                 uint64_t now = clock_now_ns(subs[i].clock_id);
                 uint64_t rem = subs[i].deadline_ns > now ? subs[i].deadline_ns - now : 0;
-                if (rem < min_wait_ns) min_wait_ns = rem;
+                if (rem < guest_rem_ns) guest_rem_ns = rem;
             }
         }
 
-        if (has_clock) {
-            if (min_wait_ns == 0) {
-                finish_wait(st, wid, UN_WAKE_DEADLINE);
-                break;
-            }
+        if (has_clock && guest_rem_ns == 0) {
+            finish_wait(st, wid, UN_WAKE_DEADLINE);
+            break;
+        }
+
+        uint64_t min_wait_ns = guest_rem_ns < host_rem_ns ? guest_rem_ns : host_rem_ns;
+        if (min_wait_ns != UINT64_MAX) {
             /* Cap each wait slice to 1 hour so huge WASI timeouts (e.g.
              * UINT64_MAX) never overflow timespec.tv_sec. */
             const uint64_t MAX_SLICE_NS = 3600ULL * NS_PER_SEC;
@@ -506,8 +648,8 @@ uint32_t un_poll_oneoff(
             rel.tv_nsec = (long)(slice_ns % NS_PER_SEC);
             (void)pthread_cond_timedwait_relative_np(&st->cv, &st->mu, &rel);
 #else
-            uint64_t mono_now = un_monotonic_ns();
-            uint64_t target = (UINT64_MAX - mono_now < slice_ns) ? UINT64_MAX : mono_now + slice_ns;
+            uint64_t now_wait = un_monotonic_ns();
+            uint64_t target = (UINT64_MAX - now_wait < slice_ns) ? UINT64_MAX : now_wait + slice_ns;
             struct timespec abs_ts;
             abs_ts.tv_sec = (time_t)(target / NS_PER_SEC);
             abs_ts.tv_nsec = (long)(target % NS_PER_SEC);

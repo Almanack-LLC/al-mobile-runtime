@@ -10,6 +10,7 @@
 #include "un_guest.h"
 #include "un_kernel.h"
 #include "un_serial.h"
+#include "un_vsock.h"
 #include "un_wait.h"
 #include "un_wasi.h"
 #include "unkernel.h"
@@ -24,6 +25,7 @@ struct UnKernel {
     UnWasi* wasi;
     UnBlock* block;
     UnSerial* serial;
+    UnVsock* vsock;
     UnGuest* guest;
     int bare;
     int booted;
