@@ -122,7 +122,8 @@ uint32_t un_vsock_send(
     size_t mem_size,
     uint64_t hdr_addr,
     uint64_t data_addr,
-    uint32_t len
+    uint32_t len,
+    int* out_raised
 );
 uint32_t un_vsock_rx_len(UnVsock* v);
 /* Pops the head packet; returns 0 on success (*out_len = full wire length, or

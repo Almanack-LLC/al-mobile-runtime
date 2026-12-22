@@ -56,10 +56,15 @@ fn decode_hdr(b: &[u8]) -> Header {
 }
 
 fn guest_send(v: *mut UnVsock, h: Header, payload: &[u8]) -> u32 {
+    guest_send_with_raised(v, h, payload).0
+}
+
+fn guest_send_with_raised(v: *mut UnVsock, h: Header, payload: &[u8]) -> (u32, c_int) {
     let mut mem = vec![0u8; UN_VSOCK_HEADER_SIZE + payload.len() + 64];
     mem[0..UN_VSOCK_HEADER_SIZE].copy_from_slice(&encode_hdr(h));
     mem[UN_VSOCK_HEADER_SIZE..UN_VSOCK_HEADER_SIZE + payload.len()].copy_from_slice(payload);
-    unsafe {
+    let mut raised: c_int = 0;
+    let rc = unsafe {
         un_vsock_send(
             v,
             mem.as_ptr(),
@@ -67,8 +72,10 @@ fn guest_send(v: *mut UnVsock, h: Header, payload: &[u8]) -> u32 {
             0,
             UN_VSOCK_HEADER_SIZE as u64,
             payload.len() as u32,
+            &mut raised,
         )
-    }
+    };
+    (rc, raised)
 }
 
 fn guest_recv(v: *mut UnVsock) -> Option<(Header, Vec<u8>)> {
@@ -163,9 +170,9 @@ fn framing_validation_bounds_and_recv_truncation() {
 
     // Out-of-bounds hdr_addr / data_addr -> -14 (-EFAULT).
     let mem = [0u8; 64];
-    assert_eq!(unsafe { un_vsock_send(v.0, mem.as_ptr(), mem.len(), 32, 0, 0) }, (-14i32) as u32);
-    assert_eq!(unsafe { un_vsock_send(v.0, mem.as_ptr(), mem.len(), u64::MAX - 8, 0, 0) }, (-14i32) as u32);
-    assert_eq!(unsafe { un_vsock_send(v.0, mem.as_ptr(), mem.len(), 0, 50, 32) }, (-14i32) as u32);
+    assert_eq!(unsafe { un_vsock_send(v.0, mem.as_ptr(), mem.len(), 32, 0, 0, ptr::null_mut()) }, (-14i32) as u32);
+    assert_eq!(unsafe { un_vsock_send(v.0, mem.as_ptr(), mem.len(), u64::MAX - 8, 0, 0, ptr::null_mut()) }, (-14i32) as u32);
+    assert_eq!(unsafe { un_vsock_send(v.0, mem.as_ptr(), mem.len(), 0, 50, 32, ptr::null_mut()) }, (-14i32) as u32);
 
     // Wrong dst_cid -> violation, no packet queued.
     let bad_cid = Header {
@@ -411,16 +418,90 @@ fn half_close_shutdown_and_close_timeout() {
     );
 
     // Host close with silent peer arms 8 s close timer -> un_vsock_tick sends OP_RST.
-    let (c2, _) = connect_pair(v.0, 1022, 4096);
+    let (c2, local_port2) = connect_pair(v.0, 1022, 4096);
     unsafe { un_vsock_close(c2.0) };
     let (hsh, _) = guest_recv(v.0).expect("OP_SHUTDOWN from host close");
     assert_eq!(hsh.op, UN_VSOCK_OP_SHUTDOWN);
     assert_eq!(hsh.flags, UN_VSOCK_SHUT_RCV | UN_VSOCK_SHUT_SEND);
+    // Guest sending only SHUT_SEND while host is closing must NOT trigger immediate RST.
+    let peer_shut_send = Header {
+        src_cid: UN_VSOCK_GUEST_CID,
+        dst_cid: UN_VSOCK_HOST_CID,
+        src_port: 1022,
+        dst_port: local_port2,
+        len: 0,
+        type_: UN_VSOCK_TYPE_STREAM,
+        op: UN_VSOCK_OP_SHUTDOWN,
+        flags: UN_VSOCK_SHUT_SEND,
+        buf_alloc: 4096,
+        fwd_cnt: 0,
+    };
+    assert_eq!(guest_send(v.0, peer_shut_send, &[]), 0);
+    assert!(guest_recv(v.0).is_none(), "SHUT_SEND alone while closing must not send OP_RST");
     let close_t = unsafe { un_vsock_next_timer_ns(v.0) };
     assert_ne!(close_t, u64::MAX);
     assert_eq!(unsafe { un_vsock_tick(v.0, close_t) }, 1);
     let (hclose_rst, _) = guest_recv(v.0).expect("OP_RST after close timeout");
     assert_eq!(hclose_rst.op, UN_VSOCK_OP_RST);
+
+    // RST received while host is in CONN_CLOSING is a clean end (EOF), not ECONNRESET.
+    let (c3, local_port3) = connect_pair(v.0, 1022, 4096);
+    unsafe { un_vsock_close(c3.0) };
+    let (hsh3, _) = guest_recv(v.0).expect("OP_SHUTDOWN from host close");
+    assert_eq!(hsh3.op, UN_VSOCK_OP_SHUTDOWN);
+    let peer_rst = Header {
+        src_cid: UN_VSOCK_GUEST_CID,
+        dst_cid: UN_VSOCK_HOST_CID,
+        src_port: 1022,
+        dst_port: local_port3,
+        len: 0,
+        type_: UN_VSOCK_TYPE_STREAM,
+        op: UN_VSOCK_OP_RST,
+        flags: 0,
+        buf_alloc: 0,
+        fwd_cnt: 0,
+    };
+    assert_eq!(guest_send(v.0, peer_rst, &[]), 0);
+    let mut n3 = 99usize;
+    assert_eq!(
+        unsafe { un_vsock_read_deadline(c3.0, buf.as_mut_ptr(), buf.len(), 0, &mut n3) },
+        UN_VSOCK_OK,
+        "RST while closing must be clean EOF, not ECONNRESET"
+    );
+    assert_eq!(n3, 0);
+}
+
+#[test]
+fn kernel_thread_vsock_send_does_not_invoke_host_raise_cb() {
+    unsafe extern "C" fn count_raise(ctx: *mut c_void) {
+        let c = unsafe { &*(ctx as *const AtomicUsize) };
+        c.fetch_add(1, Ordering::SeqCst);
+    }
+    let raise_calls = Box::new(AtomicUsize::new(0));
+    let ctx = &*raise_calls as *const AtomicUsize as *mut c_void;
+    let v = VsockGuard(unsafe { un_vsock_new(1, 0, Some(count_raise), None, ctx) });
+    assert_eq!(unsafe { un_vsock_init(v.0, UN_VSOCK_GUEST_CID as u32, 16384 + 44) }, 0);
+
+    // Unknown port REQUEST generates an OP_RST reply on the kernel thread:
+    // out_raised must be 1, but raise_cb must NOT be called (no spurious UN_WAKE_HOST).
+    let req = Header {
+        src_cid: UN_VSOCK_GUEST_CID,
+        dst_cid: UN_VSOCK_HOST_CID,
+        src_port: 5000,
+        dst_port: 6000,
+        len: 0,
+        type_: UN_VSOCK_TYPE_STREAM,
+        op: UN_VSOCK_OP_REQUEST,
+        flags: 0,
+        buf_alloc: 4096,
+        fwd_cnt: 0,
+    };
+    let (rc, raised) = guest_send_with_raised(v.0, req, &[]);
+    assert_eq!(rc, 0);
+    assert_eq!(raised, 1);
+    assert_eq!(raise_calls.load(Ordering::SeqCst), 0, "un_vsock_send must not invoke raise_cb");
+    let (h, _) = guest_recv(v.0).expect("OP_RST reply");
+    assert_eq!(h.op, UN_VSOCK_OP_RST);
 }
 
 #[test]

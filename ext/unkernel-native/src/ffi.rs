@@ -665,6 +665,7 @@ unsafe extern "C" {
         hdr_addr: u64,
         data_addr: u64,
         len: u32,
+        out_raised: *mut c_int,
     ) -> u32;
     pub fn un_vsock_rx_len(v: *mut UnVsock) -> u32;
     pub fn un_vsock_recv(

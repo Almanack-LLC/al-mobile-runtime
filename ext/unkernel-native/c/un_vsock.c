@@ -742,8 +742,10 @@ uint32_t un_vsock_send(
     size_t mem_size,
     uint64_t hdr_addr,
     uint64_t data_addr,
-    uint32_t len
+    uint32_t len,
+    int* out_raised
 ) {
+    if (out_raised != NULL) *out_raised = 0;
     if (v == NULL) return (uint32_t)-19;
     if (mem == NULL) return (uint32_t)-14;
     if (!range_ok(mem_size, hdr_addr, UN_VSOCK_HEADER_SIZE)) return (uint32_t)-14;
@@ -780,7 +782,7 @@ uint32_t un_vsock_send(
         v->stats.violations++;
         if (refuse_header_locked(v, &h)) raised = 1;
         pthread_mutex_unlock(&v->mu);
-        vsock_notify(v, raised, 0);
+        if (out_raised != NULL) *out_raised = raised;
         return 0;
     }
 
@@ -790,7 +792,7 @@ uint32_t un_vsock_send(
         if (h.op == UN_VSOCK_OP_REQUEST) v->stats.refused++;
         if (refuse_header_locked(v, &h)) raised = 1;
         pthread_mutex_unlock(&v->mu);
-        vsock_notify(v, raised, 0);
+        if (out_raised != NULL) *out_raised = raised;
         return 0;
     }
 
@@ -801,8 +803,17 @@ uint32_t un_vsock_send(
             destroy_conn = c;
         }
     } else if (h.op == UN_VSOCK_OP_RST) {
-        int err = (c->state == CONN_CONNECTING) ? UN_VSOCK_ECONNREFUSED : UN_VSOCK_ECONNRESET;
-        if (c->state == CONN_CONNECTING) v->stats.refused++;
+        /* Match core.mjs:3898-3902: RST while closing or after both peer SHUT_SEND
+         * and host SHUT_SEND is a clean end (err = 0), not ECONNRESET. */
+        int err;
+        if (c->state == CONN_CONNECTING) {
+            err = UN_VSOCK_ECONNREFUSED;
+            v->stats.refused++;
+        } else if (c->state == CONN_CLOSING || (c->peer_shut_send && c->host_shut_sent)) {
+            err = 0;
+        } else {
+            err = UN_VSOCK_ECONNRESET;
+        }
         if (close_conn_locked(c, err, 0, &raised)) {
             destroy_conn = c;
         }
@@ -864,7 +875,8 @@ uint32_t un_vsock_send(
                 c->credit_retry_at_ns = 0;
             }
             pthread_cond_broadcast(&c->cv);
-            if ((c->peer_shut_send && c->peer_shut_rcv) || c->host_shut_sent) {
+            /* Match core.mjs:3892: reset only when peer shut both directions. */
+            if (c->peer_shut_send && c->peer_shut_rcv) {
                 if (close_conn_locked(c, 0, 1, &raised)) {
                     destroy_conn = c;
                 }
@@ -885,7 +897,11 @@ uint32_t un_vsock_send(
     if (destroy_conn != NULL) {
         conn_destroy(destroy_conn);
     }
-    vsock_notify(v, raised, timer_armed);
+    /* Kernel thread: do NOT call raise_cb (un_kernel_raise -> un_wait_post_wakeup)
+     * or timer_cb; un_imports.c ORs UN_IRQ_VSOCK into irq_pending directly and
+     * folds it before returning to the guest, avoiding spurious UN_WAKE_HOST. */
+    (void)timer_armed;
+    if (out_raised != NULL) *out_raised = raised;
     return 0;
 }
 

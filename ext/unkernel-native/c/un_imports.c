@@ -642,7 +642,11 @@ U32 m8_unkernelImport8_unkernel22_wasmX5FdriverX5FvsockX5Finit(wasmModuleInstanc
 /* unkernel.wasm_driver_vsock_send */
 U32 m8_unkernelImport8_unkernel22_wasmX5FdriverX5FvsockX5Fsend(wasmModuleInstance* i, U64 a1, U64 a2, U32 a3) {
     UnKernel* k = BARE(i, __func__);
-    U32 r = un_vsock_send(k->vsock, MEM(k), a1, a2, a3);
+    int raised = 0;
+    U32 r = un_vsock_send(k->vsock, MEM(k), a1, a2, a3, &raised);
+    if (raised && !atomic_load(&k->ended)) {
+        atomic_fetch_or_explicit(&k->irq_pending, UN_IRQ_VSOCK, memory_order_release);
+    }
     un_kernel_fold_irqs(k);
     return r;
 }
