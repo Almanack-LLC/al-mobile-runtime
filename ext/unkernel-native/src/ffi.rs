@@ -55,6 +55,16 @@ unsafe extern "C" {
     pub fn un_wait_new() -> *mut UnWaitState;
     pub fn un_wait_free(st: *mut UnWaitState);
     pub fn un_wait_set_drain_cb(st: *mut UnWaitState, cb: Option<unsafe extern "C" fn(*mut c_void)>, ctx: *mut c_void);
+    pub fn un_wait_set_timer_cb(
+        st: *mut UnWaitState,
+        next_fn: Option<unsafe extern "C" fn(*mut c_void) -> u64>,
+        tick_fn: Option<unsafe extern "C" fn(*mut c_void, u64) -> c_int>,
+        ctx: *mut c_void,
+    );
+    pub fn un_wait_post_timer_update(st: *mut UnWaitState);
+    pub fn un_wait_current(st: *mut UnWaitState, out: *mut UnWaitRecord);
+    pub fn un_wait_watch(st: *mut UnWaitState, id: u64) -> c_int;
+    pub fn un_wait_watched(st: *mut UnWaitState, id: u64, out: *mut UnWaitRecord) -> c_int;
     pub fn un_wait_post_io(st: *mut UnWaitState);
     pub fn un_wait_post_wakeup(st: *mut UnWaitState);
     pub fn un_wait_set_stdin_queued(st: *mut UnWaitState, bytes: usize);
@@ -456,6 +466,7 @@ pub struct UnKernelConfig {
     pub headroom: usize,
     pub cols: u32,
     pub rows: u32,
+    pub no_vsock: c_int,
 }
 
 #[repr(C)]
@@ -474,6 +485,7 @@ unsafe extern "C" {
     pub fn un_kernel_set_console_size(k: *mut UnKernel, cols: u32, rows: u32);
     pub fn un_kernel_request_end(k: *mut UnKernel);
     pub fn un_kernel_raise(k: *mut UnKernel, mask: u32);
+    pub fn un_kernel_vsock(k: *mut UnKernel) -> *mut UnVsock;
     pub fn un_kernel_irq_word(k: *mut UnKernel) -> u32;
 }
 
@@ -568,4 +580,126 @@ unsafe extern "C" {
         ctx: *mut c_void,
     );
     pub fn un_app_test_push_console(a: *mut UnApp, data: *const u8, len: usize) -> c_int;
+    pub fn un_vsock_test_set_raise_hook(
+        v: *mut UnVsock,
+        hook: Option<unsafe extern "C" fn(*mut c_void)>,
+        ctx: *mut c_void,
+    );
+}
+
+// Virtio-vsock transport (c/un_vsock.{h,c}, task 4.3).
+pub const UN_VSOCK_HOST_CID: u64 = 2;
+pub const UN_VSOCK_GUEST_CID: u64 = 3;
+pub const UN_VSOCK_HEADER_SIZE: usize = 44;
+pub const UN_VSOCK_TYPE_STREAM: u16 = 1;
+
+pub const UN_VSOCK_OP_REQUEST: u16 = 1;
+pub const UN_VSOCK_OP_RESPONSE: u16 = 2;
+pub const UN_VSOCK_OP_RST: u16 = 3;
+pub const UN_VSOCK_OP_SHUTDOWN: u16 = 4;
+pub const UN_VSOCK_OP_RW: u16 = 5;
+pub const UN_VSOCK_OP_CREDIT_UPDATE: u16 = 6;
+pub const UN_VSOCK_OP_CREDIT_REQUEST: u16 = 7;
+
+pub const UN_VSOCK_SHUT_RCV: u32 = 1;
+pub const UN_VSOCK_SHUT_SEND: u32 = 2;
+
+pub const UN_VSOCK_OK: c_int = 0;
+pub const UN_VSOCK_EIO: c_int = -5;
+pub const UN_VSOCK_ENODEV: c_int = -19;
+pub const UN_VSOCK_EINVAL: c_int = -22;
+pub const UN_VSOCK_EPIPE: c_int = -32;
+pub const UN_VSOCK_ECONNABORTED: c_int = -103;
+pub const UN_VSOCK_ECONNRESET: c_int = -104;
+pub const UN_VSOCK_ETIMEDOUT: c_int = -110;
+pub const UN_VSOCK_ECONNREFUSED: c_int = -111;
+
+#[repr(C)]
+pub struct UnVsock {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct UnVsockConn {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnVsockStats {
+    pub from_guest: u64,
+    pub from_guest_bytes: u64,
+    pub to_guest: u64,
+    pub to_guest_bytes: u64,
+    pub open: u64,
+    pub connected: u64,
+    pub refused: u64,
+    pub resets: u64,
+    pub violations: u64,
+}
+
+unsafe extern "C" {
+    pub fn un_vsock_new(
+        enabled: c_int,
+        buffer_size: u32,
+        raise_cb: Option<unsafe extern "C" fn(*mut c_void)>,
+        timer_cb: Option<unsafe extern "C" fn(*mut c_void)>,
+        cb_ctx: *mut c_void,
+    ) -> *mut UnVsock;
+    pub fn un_vsock_retain(v: *mut UnVsock);
+    pub fn un_vsock_release(v: *mut UnVsock);
+    pub fn un_vsock_detach_callbacks(v: *mut UnVsock);
+    pub fn un_vsock_shutdown(v: *mut UnVsock);
+    pub fn un_vsock_is_enabled(v: *mut UnVsock) -> c_int;
+    pub fn un_vsock_is_down(v: *mut UnVsock) -> c_int;
+    pub fn un_vsock_stats(v: *mut UnVsock) -> UnVsockStats;
+    pub fn un_vsock_next_timer_ns(v: *mut UnVsock) -> u64;
+    pub fn un_vsock_tick(v: *mut UnVsock, now_ns: u64) -> c_int;
+    pub fn un_vsock_wait_retry(v: *mut UnVsock, deadline_ns: u64) -> c_int;
+
+    pub fn un_vsock_init(v: *mut UnVsock, guest_cid: u32, rx_max: u32) -> u32;
+    pub fn un_vsock_send(
+        v: *mut UnVsock,
+        mem: *const u8,
+        mem_size: usize,
+        hdr_addr: u64,
+        data_addr: u64,
+        len: u32,
+    ) -> u32;
+    pub fn un_vsock_rx_len(v: *mut UnVsock) -> u32;
+    pub fn un_vsock_recv(
+        v: *mut UnVsock,
+        mem: *mut u8,
+        mem_size: usize,
+        buf_addr: u64,
+        max: u32,
+        out_len: *mut u32,
+    ) -> c_int;
+    pub fn un_vsock_keep(v: *mut UnVsock, guest_port: u32, host_port: u32) -> u32;
+
+    pub fn un_vsock_connect(
+        v: *mut UnVsock,
+        remote_port: u32,
+        timeout_ms: c_int,
+        out_conn: *mut *mut UnVsockConn,
+    ) -> c_int;
+    pub fn un_vsock_write_all_deadline(
+        c: *mut UnVsockConn,
+        data: *const u8,
+        len: usize,
+        deadline_ns: u64,
+        out_queued: *mut usize,
+    ) -> c_int;
+    pub fn un_vsock_read_deadline(
+        c: *mut UnVsockConn,
+        buf: *mut u8,
+        cap: usize,
+        deadline_ns: u64,
+        out_n: *mut usize,
+    ) -> c_int;
+    pub fn un_vsock_close(c: *mut UnVsockConn);
+    pub fn un_vsock_reset(c: *mut UnVsockConn);
+    pub fn un_vsock_conn_release(c: *mut UnVsockConn);
+    pub fn un_vsock_conn_local_port(c: *const UnVsockConn) -> u32;
+    pub fn un_vsock_conn_remote_port(c: *const UnVsockConn) -> u32;
 }

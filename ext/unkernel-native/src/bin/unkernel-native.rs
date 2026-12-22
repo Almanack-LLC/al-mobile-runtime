@@ -661,6 +661,7 @@ fn main() {
             headroom: 0,
             cols: init_cols,
             rows: init_rows,
+            no_vsock: 0,
         },
         jit: 0,
         on_end: Some(on_app_end),

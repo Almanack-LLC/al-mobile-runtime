@@ -31,6 +31,7 @@ fn config(distro: *const c_char, overlay: *const c_char, boot: *const UnBootOver
         headroom: 0,
         cols: 0,
         rows: 0,
+        no_vsock: 0,
     }
 }
 
@@ -232,6 +233,7 @@ fn scenario(scen: i32) -> Scenario {
         headroom: 0,
         cols: 0,
         rows: 0,
+        no_vsock: 0,
     };
     let mut log = [0u64; 32];
     let mut n = 0usize;
@@ -304,6 +306,7 @@ fn the_memory_size_is_checked_against_the_kernels_limits() {
             headroom: 0,
             cols: 0,
             rows: 0,
+            no_vsock: 0,
         };
         let mut err = [0 as std::ffi::c_char; 256];
         let k = unsafe { un_kernel_create(&cfg, err.as_mut_ptr(), err.len()) };

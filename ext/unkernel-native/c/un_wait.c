@@ -28,6 +28,10 @@ struct UnWaitState {
     UnWaitStats stats;
     un_drain_fn drain_cb;
     void* drain_ctx;
+    un_timer_next_fn timer_next_cb;
+    un_timer_tick_fn timer_tick_cb;
+    void* timer_ctx;
+    uint64_t timer_gen;
     uint64_t next_wait_id;
     UnWaitRecord current_wait;
     uint64_t watch_id;
@@ -146,6 +150,30 @@ void un_wait_set_drain_cb(UnWaitState* st, un_drain_fn cb, void* ctx) {
     pthread_mutex_lock(&st->mu);
     st->drain_cb = cb;
     st->drain_ctx = ctx;
+    pthread_mutex_unlock(&st->mu);
+}
+
+void un_wait_set_timer_cb(
+    UnWaitState* st,
+    un_timer_next_fn next_fn,
+    un_timer_tick_fn tick_fn,
+    void* ctx
+) {
+    if (st == NULL) return;
+    pthread_mutex_lock(&st->mu);
+    st->timer_next_cb = next_fn;
+    st->timer_tick_cb = tick_fn;
+    st->timer_ctx = ctx;
+    st->timer_gen++;
+    pthread_cond_signal(&st->cv);
+    pthread_mutex_unlock(&st->mu);
+}
+
+void un_wait_post_timer_update(UnWaitState* st) {
+    if (st == NULL) return;
+    pthread_mutex_lock(&st->mu);
+    st->timer_gen++;
+    pthread_cond_signal(&st->cv);
     pthread_mutex_unlock(&st->mu);
 }
 
@@ -480,22 +508,73 @@ uint32_t un_poll_oneoff(
             break;
         }
 
+        /* Query optional host timer OUTSIDE st->mu to preserve lock order
+         * (vsock->mu -> wait->mu), then recheck all wake predicates. */
+        uint64_t host_deadline = UINT64_MAX;
+        un_timer_next_fn tnext = st->timer_next_cb;
+        un_timer_tick_fn ttick = st->timer_tick_cb;
+        void* tctx = st->timer_ctx;
+        if (tnext != NULL) {
+            uint64_t gen = st->timer_gen;
+            pthread_mutex_unlock(&st->mu);
+            host_deadline = tnext(tctx);
+            pthread_mutex_lock(&st->mu);
+            if (st->ending
+                || st->pending_input > 0
+                || st->pending_io > 0
+                || st->pending_wakeup > 0
+                || st->timer_gen != gen
+                || (st->stdin_queued > 0 && st->stdin_queued != stdin_q)) {
+                continue;
+            }
+        }
+
         int has_clock = 0;
-        uint64_t min_wait_ns = UINT64_MAX;
+        uint64_t guest_rem_ns = UINT64_MAX;
         for (uint32_t i = 0; i < nsubs; i++) {
             if (subs[i].tag == UN_WASI_EVENTTYPE_CLOCK) {
                 has_clock = 1;
                 uint64_t now = clock_now_ns(subs[i].clock_id);
                 uint64_t rem = subs[i].deadline_ns > now ? subs[i].deadline_ns - now : 0;
-                if (rem < min_wait_ns) min_wait_ns = rem;
+                if (rem < guest_rem_ns) guest_rem_ns = rem;
             }
         }
 
-        if (has_clock) {
-            if (min_wait_ns == 0) {
-                finish_wait(st, wid, UN_WAKE_DEADLINE);
+        uint64_t host_rem_ns = UINT64_MAX;
+        uint64_t mono_now = 0;
+        if (host_deadline != UINT64_MAX) {
+            mono_now = un_monotonic_ns();
+            host_rem_ns = host_deadline > mono_now ? host_deadline - mono_now : 0;
+        }
+
+        /* Handle due host timer BEFORE an equal guest deadline so host ticks
+         * cannot starve behind an equal clock subscription. */
+        if (host_deadline != UINT64_MAX && host_rem_ns == 0 && host_rem_ns <= guest_rem_ns) {
+            int fired = 0;
+            if (ttick != NULL) {
+                pthread_mutex_unlock(&st->mu);
+                fired = ttick(tctx, mono_now);
+                pthread_mutex_lock(&st->mu);
+            }
+            if (fired != 0) {
+                if (st->ending || st->pending_input > 0 || st->pending_wakeup > 0) {
+                    continue;
+                }
+                st->stats.io_drained++;
+                stdin_q = st->stdin_queued;
+                finish_wait(st, wid, UN_WAKE_IO);
                 break;
             }
+            continue;
+        }
+
+        if (has_clock && guest_rem_ns == 0) {
+            finish_wait(st, wid, UN_WAKE_DEADLINE);
+            break;
+        }
+
+        uint64_t min_wait_ns = guest_rem_ns < host_rem_ns ? guest_rem_ns : host_rem_ns;
+        if (min_wait_ns != UINT64_MAX) {
             /* Cap each wait slice to 1 hour so huge WASI timeouts (e.g.
              * UINT64_MAX) never overflow timespec.tv_sec. */
             const uint64_t MAX_SLICE_NS = 3600ULL * NS_PER_SEC;
@@ -506,8 +585,8 @@ uint32_t un_poll_oneoff(
             rel.tv_nsec = (long)(slice_ns % NS_PER_SEC);
             (void)pthread_cond_timedwait_relative_np(&st->cv, &st->mu, &rel);
 #else
-            uint64_t mono_now = un_monotonic_ns();
-            uint64_t target = (UINT64_MAX - mono_now < slice_ns) ? UINT64_MAX : mono_now + slice_ns;
+            uint64_t now_wait = un_monotonic_ns();
+            uint64_t target = (UINT64_MAX - now_wait < slice_ns) ? UINT64_MAX : now_wait + slice_ns;
             struct timespec abs_ts;
             abs_ts.tv_sec = (time_t)(target / NS_PER_SEC);
             abs_ts.tv_nsec = (long)(target % NS_PER_SEC);

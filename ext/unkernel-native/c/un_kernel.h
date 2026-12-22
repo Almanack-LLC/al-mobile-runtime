@@ -22,6 +22,7 @@
 #include <stdint.h>
 
 #include "un_boot_assets.h"
+#include "un_vsock.h"
 #include "un_wait.h"
 #include "un_wasi.h"
 
@@ -38,6 +39,7 @@ enum {
 /* IRQ masks, as the JS host's raw setIrqBits/raiseIrq values. */
 enum {
     UN_IRQ_CONSOLE = 2,        /* sendInput, setConsoleSize (core.mjs:24227, 24234) */
+    UN_IRQ_VSOCK = 1u << 6,    /* VsockDevice raise: raiseIrq(6) (core.mjs:23696) */
     UN_IRQ_SERIAL = 1u << 12,  /* SerialDevice raise: raiseIrq(12) */
 };
 
@@ -50,6 +52,7 @@ typedef struct UnKernelConfig {
     size_t stack_size;             /* per task fiber; 0: 1 MiB */
     size_t headroom;               /* above the guard page; 0: 64 KiB */
     uint32_t cols, rows;           /* console size; 0: 80x24 */
+    int no_vsock;                  /* 0: vsock enabled; non-zero: disabled (-ENODEV) */
 } UnKernelConfig;
 
 /* How a boot ended. */
@@ -114,6 +117,10 @@ int un_kernel_wait_watched(UnKernel* k, uint64_t id, UnWaitRecord* out);
  * word by the kernel thread at its next guest re-entry; dropped once the
  * guest has ended. */
 void un_kernel_raise(UnKernel* k, uint32_t mask);
+
+/* Returns the kernel's refcounted vsock transport (borrowed while k is alive;
+ * callers may retain via un_vsock_retain / un_vsock_connect). */
+UnVsock* un_kernel_vsock(UnKernel* k);
 
 void un_kernel_free(UnKernel* k);
 

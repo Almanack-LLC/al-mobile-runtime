@@ -634,7 +634,7 @@ U64 m8_unkernelImport8_unkernel23_wasmX5FdriverX5FsoundX5Fwrite(wasmModuleInstan
 /* unkernel.wasm_driver_vsock_init */
 U32 m8_unkernelImport8_unkernel22_wasmX5FdriverX5FvsockX5Finit(wasmModuleInstance* i, U32 a1, U32 a2) {
     UnKernel* k = BARE(i, __func__);
-    U32 r = un_absent_wasm_driver_vsock_init(i, a1, a2);
+    U32 r = un_vsock_init(k->vsock, a1, a2);
     un_kernel_fold_irqs(k);
     return r;
 }
@@ -642,7 +642,7 @@ U32 m8_unkernelImport8_unkernel22_wasmX5FdriverX5FvsockX5Finit(wasmModuleInstanc
 /* unkernel.wasm_driver_vsock_send */
 U32 m8_unkernelImport8_unkernel22_wasmX5FdriverX5FvsockX5Fsend(wasmModuleInstance* i, U64 a1, U64 a2, U32 a3) {
     UnKernel* k = BARE(i, __func__);
-    U32 r = un_absent_wasm_driver_vsock_send(i, a1, a2, a3);
+    U32 r = un_vsock_send(k->vsock, MEM(k), a1, a2, a3);
     un_kernel_fold_irqs(k);
     return r;
 }
@@ -650,7 +650,7 @@ U32 m8_unkernelImport8_unkernel22_wasmX5FdriverX5FvsockX5Fsend(wasmModuleInstanc
 /* unkernel.wasm_driver_vsock_rx_len */
 U32 m8_unkernelImport8_unkernel24_wasmX5FdriverX5FvsockX5FrxX5Flen(wasmModuleInstance* i) {
     UnKernel* k = BARE(i, __func__);
-    U32 r = un_absent_wasm_driver_vsock_rx_len(i);
+    U32 r = un_vsock_rx_len(k->vsock);
     un_kernel_fold_irqs(k);
     return r;
 }
@@ -658,15 +658,19 @@ U32 m8_unkernelImport8_unkernel24_wasmX5FdriverX5FvsockX5FrxX5Flen(wasmModuleIns
 /* unkernel.wasm_driver_vsock_recv */
 U32 m8_unkernelImport8_unkernel22_wasmX5FdriverX5FvsockX5Frecv(wasmModuleInstance* i, U64 a1, U32 a2) {
     UnKernel* k = BARE(i, __func__);
-    U32 r = un_absent_wasm_driver_vsock_recv(i, a1, a2);
+    uint32_t out_len = 0;
+    int rc = un_vsock_recv(k->vsock, MEM(k), a1, a2, &out_len);
+    if (rc < 0) {
+        un_guest_end(k->guest, UN_GUEST_FATAL, "wasm_driver_vsock_recv: buffer out of bounds");
+    }
     un_kernel_fold_irqs(k);
-    return r;
+    return out_len;
 }
 
 /* unkernel.wasm_driver_vsock_keep */
 U32 m8_unkernelImport8_unkernel22_wasmX5FdriverX5FvsockX5Fkeep(wasmModuleInstance* i, U32 a1, U32 a2) {
     UnKernel* k = BARE(i, __func__);
-    U32 r = un_absent_wasm_driver_vsock_keep(i, a1, a2);
+    U32 r = un_vsock_keep(k->vsock, a1, a2);
     un_kernel_fold_irqs(k);
     return r;
 }
