@@ -31,6 +31,8 @@ fn default_cfg(distro: &CString) -> UnAppConfig {
         jit: 0,
         on_end: None,
         on_end_ctx: ptr::null_mut(),
+        on_diag: None,
+        on_diag_ctx: ptr::null_mut(),
     }
 }
 
