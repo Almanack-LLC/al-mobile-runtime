@@ -427,6 +427,19 @@ static int remove_conn_locked(UnVsock* v, UnVsockConn* c) {
     return 0;
 }
 
+/* Completes a deferred host close once TX is drained or peer shut rcv. */
+static void maybe_finish_close_locked(UnVsockConn* c, uint64_t now_ns, int* raised, int* timer_armed) {
+    if (c->close_wanted && !c->host_shut_sent && (c->tx_len == 0 || c->peer_shut_rcv)) {
+        c->host_shut_sent = 1;
+        c->state = CONN_CLOSING;
+        if (send_ctrl_locked(c, UN_VSOCK_OP_SHUTDOWN, UN_VSOCK_SHUT_RCV | UN_VSOCK_SHUT_SEND)) {
+            *raised = 1;
+        }
+        c->close_deadline_ns = now_ns + CLOSE_TIMEOUT_NS;
+        *timer_armed = 1;
+    }
+}
+
 /* Drains TX ring into to_guest packets while peer credit permits.
  * Sets *raised and *timer_armed when applicable. */
 static void flush_tx_locked(UnVsockConn* c, uint64_t now_ns, int* raised, int* timer_armed) {
@@ -436,6 +449,7 @@ static void flush_tx_locked(UnVsockConn* c, uint64_t now_ns, int* raised, int* t
         c->tx_len = 0;
         c->tx_head = 0;
         c->credit_retry_at_ns = 0;
+        maybe_finish_close_locked(c, now_ns, raised, timer_armed);
         return;
     }
 
@@ -471,15 +485,7 @@ static void flush_tx_locked(UnVsockConn* c, uint64_t now_ns, int* raised, int* t
     }
 
     c->credit_retry_at_ns = 0;
-    if (c->close_wanted && !c->host_shut_sent) {
-        c->host_shut_sent = 1;
-        c->state = CONN_CLOSING;
-        if (send_ctrl_locked(c, UN_VSOCK_OP_SHUTDOWN, UN_VSOCK_SHUT_RCV | UN_VSOCK_SHUT_SEND)) {
-            *raised = 1;
-        }
-        c->close_deadline_ns = now_ns + CLOSE_TIMEOUT_NS;
-        *timer_armed = 1;
-    }
+    maybe_finish_close_locked(c, now_ns, raised, timer_armed);
 }
 
 /* Transitions conn to CLOSED, optionally sending OP_RST, removes from table,
@@ -880,6 +886,8 @@ uint32_t un_vsock_send(
                 if (close_conn_locked(c, 0, 1, &raised)) {
                     destroy_conn = c;
                 }
+            } else if (c->peer_shut_rcv) {
+                maybe_finish_close_locked(c, now_ns, &raised, &timer_armed);
             }
             break;
 

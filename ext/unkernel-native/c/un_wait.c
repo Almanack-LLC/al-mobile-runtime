@@ -369,6 +369,23 @@ static int range_ok(size_t mem_size, uint32_t off, size_t len) {
     return (size_t)off <= mem_size && len <= mem_size - (size_t)off;
 }
 
+/* Queries and fires a due host timer outside st->mu so a guest repeatedly
+ * polling already-ready clocks cannot starve host timers (e.g. vsock). */
+static int run_due_host_timers(UnWaitState* st) {
+    pthread_mutex_lock(&st->mu);
+    un_timer_next_fn tnext = st->timer_next_cb;
+    un_timer_tick_fn ttick = st->timer_tick_cb;
+    void* tctx = st->timer_ctx;
+    pthread_mutex_unlock(&st->mu);
+    if (tnext == NULL || ttick == NULL) return 0;
+
+    uint64_t next_ns = tnext(tctx);
+    if (next_ns == UINT64_MAX) return 0;
+    uint64_t now = un_monotonic_ns();
+    if (now < next_ns) return 0;
+    return ttick(tctx, now) != 0 ? 1 : 0;
+}
+
 uint32_t un_poll_oneoff(
     UnWaitState* st,
     uint8_t* mem,
@@ -434,6 +451,19 @@ uint32_t un_poll_oneoff(
         }
     }
 
+    /* Run any already-due host timer BEFORE the fast path so a guest polling
+     * 0-timeout / already-expired clocks cannot starve host timers. */
+    int fast_fired = run_due_host_timers(st);
+    if (fast_fired) {
+        pthread_mutex_lock(&st->mu);
+        st->stats.io_drained++;
+        un_drain_fn fcb = st->drain_cb;
+        void* fctx = st->drain_ctx;
+        stdin_q = st->stdin_queued;
+        pthread_mutex_unlock(&st->mu);
+        if (fcb != NULL) fcb(fctx);
+    }
+
     /* Fast path: if any subscription is already ready, return at once. */
     size_t ready_n = eval_ready(subs, nsubs, stdin_q, evs);
     if (ready_n > 0) {
@@ -494,22 +524,10 @@ uint32_t un_poll_oneoff(
             finish_wait(st, wid, cause);
             break;
         }
+        /* Query and tick due host timer OUTSIDE st->mu BEFORE eval_ready so
+         * equal guest/host deadlines and ready clocks cannot starve ticks,
+         * while preserving lock order (vsock->mu -> wait->mu). */
         stdin_q = st->stdin_queued;
-        size_t rn = eval_ready(subs, nsubs, stdin_q, evs);
-        if (rn > 0) {
-            UnWakeCause cause = UN_WAKE_DEADLINE;
-            for (size_t i = 0; i < rn; i++) {
-                if (evs[i].type == UN_WASI_EVENTTYPE_FD_READ) {
-                    cause = UN_WAKE_HOST_INPUT;
-                    break;
-                }
-            }
-            finish_wait(st, wid, cause);
-            break;
-        }
-
-        /* Query optional host timer OUTSIDE st->mu to preserve lock order
-         * (vsock->mu -> wait->mu), then recheck all wake predicates. */
         uint64_t host_deadline = UINT64_MAX;
         un_timer_next_fn tnext = st->timer_next_cb;
         un_timer_tick_fn ttick = st->timer_tick_cb;
@@ -529,6 +547,52 @@ uint32_t un_poll_oneoff(
             }
         }
 
+        uint64_t host_rem_ns = UINT64_MAX;
+        if (host_deadline != UINT64_MAX) {
+            uint64_t mono_now = un_monotonic_ns();
+            if (mono_now >= host_deadline) {
+                int fired = 0;
+                if (ttick != NULL) {
+                    pthread_mutex_unlock(&st->mu);
+                    fired = ttick(tctx, mono_now);
+                    pthread_mutex_lock(&st->mu);
+                }
+                if (fired != 0) {
+                    if (st->ending || st->pending_input > 0 || st->pending_wakeup > 0) {
+                        continue;
+                    }
+                    st->stats.io_drained++;
+                    stdin_q = st->stdin_queued;
+                    finish_wait(st, wid, UN_WAKE_IO);
+                    break;
+                }
+                /* tick did not enqueue work: recheck predicates / eval_ready. */
+                if (st->ending
+                    || st->pending_input > 0
+                    || st->pending_io > 0
+                    || st->pending_wakeup > 0) {
+                    continue;
+                }
+                host_deadline = UINT64_MAX;
+            } else {
+                host_rem_ns = host_deadline - mono_now;
+            }
+        }
+
+        stdin_q = st->stdin_queued;
+        size_t rn = eval_ready(subs, nsubs, stdin_q, evs);
+        if (rn > 0) {
+            UnWakeCause cause = UN_WAKE_DEADLINE;
+            for (size_t i = 0; i < rn; i++) {
+                if (evs[i].type == UN_WASI_EVENTTYPE_FD_READ) {
+                    cause = UN_WAKE_HOST_INPUT;
+                    break;
+                }
+            }
+            finish_wait(st, wid, cause);
+            break;
+        }
+
         int has_clock = 0;
         uint64_t guest_rem_ns = UINT64_MAX;
         for (uint32_t i = 0; i < nsubs; i++) {
@@ -538,34 +602,6 @@ uint32_t un_poll_oneoff(
                 uint64_t rem = subs[i].deadline_ns > now ? subs[i].deadline_ns - now : 0;
                 if (rem < guest_rem_ns) guest_rem_ns = rem;
             }
-        }
-
-        uint64_t host_rem_ns = UINT64_MAX;
-        uint64_t mono_now = 0;
-        if (host_deadline != UINT64_MAX) {
-            mono_now = un_monotonic_ns();
-            host_rem_ns = host_deadline > mono_now ? host_deadline - mono_now : 0;
-        }
-
-        /* Handle due host timer BEFORE an equal guest deadline so host ticks
-         * cannot starve behind an equal clock subscription. */
-        if (host_deadline != UINT64_MAX && host_rem_ns == 0 && host_rem_ns <= guest_rem_ns) {
-            int fired = 0;
-            if (ttick != NULL) {
-                pthread_mutex_unlock(&st->mu);
-                fired = ttick(tctx, mono_now);
-                pthread_mutex_lock(&st->mu);
-            }
-            if (fired != 0) {
-                if (st->ending || st->pending_input > 0 || st->pending_wakeup > 0) {
-                    continue;
-                }
-                st->stats.io_drained++;
-                stdin_q = st->stdin_queued;
-                finish_wait(st, wid, UN_WAKE_IO);
-                break;
-            }
-            continue;
         }
 
         if (has_clock && guest_rem_ns == 0) {

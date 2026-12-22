@@ -746,3 +746,194 @@ fn real_alpine_vsock_smoke_refuse_and_connect_1022() {
     assert_eq!(res.kind, UN_END_STOPPED);
     unsafe { un_kernel_free(k) };
 }
+
+#[test]
+fn equal_deadline_and_fast_path_expired_clock_run_host_timer() {
+    struct Ctx {
+        next_ns: Mutex<u64>,
+        return_fired: AtomicBool,
+        ticks: AtomicUsize,
+        drains: AtomicUsize,
+    }
+    unsafe extern "C" fn next_cb(ctx: *mut c_void) -> u64 {
+        let c = unsafe { &*(ctx as *const Ctx) };
+        *c.next_ns.lock().unwrap()
+    }
+    unsafe extern "C" fn tick_cb(ctx: *mut c_void, now_ns: u64) -> c_int {
+        let c = unsafe { &*(ctx as *const Ctx) };
+        let mut g = c.next_ns.lock().unwrap();
+        if *g != u64::MAX && now_ns >= *g {
+            *g = u64::MAX;
+            c.ticks.fetch_add(1, Ordering::SeqCst);
+            return if c.return_fired.load(Ordering::SeqCst) { 1 } else { 0 };
+        }
+        0
+    }
+    unsafe extern "C" fn drain_cb(ctx: *mut c_void) {
+        let c = unsafe { &*(ctx as *const Ctx) };
+        c.drains.fetch_add(1, Ordering::SeqCst);
+    }
+
+    let st = unsafe { un_wait_new() };
+    assert!(!st.is_null());
+    let ctx = Box::new(Ctx {
+        next_ns: Mutex::new(u64::MAX),
+        return_fired: AtomicBool::new(true),
+        ticks: AtomicUsize::new(0),
+        drains: AtomicUsize::new(0),
+    });
+    let ctx_ptr = &*ctx as *const Ctx as *mut c_void;
+    unsafe {
+        un_wait_set_drain_cb(st, Some(drain_cb), ctx_ptr);
+        un_wait_set_timer_cb(st, Some(next_cb), Some(tick_cb), ctx_ptr);
+    }
+
+    let mut mem = vec![0u8; 256];
+    let sub_off = 0usize;
+    let out_off = 64usize;
+    let nev_off = 128usize;
+
+    // (a) Equal absolute guest/host deadline when tick enqueues a packet (fired=1):
+    // tick runs, UN_WAKE_IO recorded, drain folds IRQ, and clock event is still returned.
+    let target_a = unsafe { un_monotonic_ns() } + 30_000_000;
+    *ctx.next_ns.lock().unwrap() = target_a;
+    ctx.return_fired.store(true, Ordering::SeqCst);
+    mem[sub_off..sub_off + 8].copy_from_slice(&101u64.to_le_bytes());
+    mem[sub_off + 8] = 0; // CLOCK
+    mem[sub_off + 16..sub_off + 20].copy_from_slice(&1u32.to_le_bytes()); // MONOTONIC
+    mem[sub_off + 24..sub_off + 32].copy_from_slice(&target_a.to_le_bytes());
+    mem[sub_off + 40..sub_off + 42].copy_from_slice(&1u16.to_le_bytes()); // ABSTIME
+
+    let st_addr = st as usize;
+    let watch_a = thread::spawn(move || {
+        let st_p = st_addr as *mut UnWaitState;
+        let dl = Instant::now() + Duration::from_secs(2);
+        let mut rec = UnWaitRecord::default();
+        loop {
+            unsafe { un_wait_current(st_p, &mut rec) };
+            if rec.id != 0 {
+                let _ = unsafe { un_wait_watch(st_p, rec.id) };
+                return rec.id;
+            }
+            if Instant::now() >= dl {
+                return 0;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let rc_a = unsafe {
+        un_poll_oneoff(st, mem.as_mut_ptr(), mem.len(), sub_off as u32, out_off as u32, 1, nev_off as u32)
+    };
+    let wid_a = watch_a.join().unwrap();
+    assert_eq!(rc_a, 0);
+    assert_eq!(ctx.ticks.load(Ordering::SeqCst), 1, "equal deadline must run tick (fired=1)");
+    assert!(ctx.drains.load(Ordering::SeqCst) >= 1, "drain_cb must fold IRQ");
+    assert_eq!(u32::from_le_bytes(mem[nev_off..nev_off + 4].try_into().unwrap()), 1);
+    if wid_a != 0 {
+        let mut w = UnWaitRecord::default();
+        if unsafe { un_wait_watched(st, wid_a, &mut w) } == 1 {
+            assert_eq!(w.cause, UN_WAKE_IO);
+        }
+    }
+
+    // (b) Equal absolute guest/host deadline when tick does NOT enqueue a packet (fired=0):
+    // tick still runs, then falls through to eval_ready -> UN_WAKE_DEADLINE + clock event.
+    let target_b = unsafe { un_monotonic_ns() } + 30_000_000;
+    *ctx.next_ns.lock().unwrap() = target_b;
+    ctx.return_fired.store(false, Ordering::SeqCst);
+    mem[sub_off + 24..sub_off + 32].copy_from_slice(&target_b.to_le_bytes());
+
+    let watch_b = thread::spawn(move || {
+        let st_p = st_addr as *mut UnWaitState;
+        let dl = Instant::now() + Duration::from_secs(2);
+        let mut rec = UnWaitRecord::default();
+        loop {
+            unsafe { un_wait_current(st_p, &mut rec) };
+            if rec.id != 0 {
+                let _ = unsafe { un_wait_watch(st_p, rec.id) };
+                return rec.id;
+            }
+            if Instant::now() >= dl {
+                return 0;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let rc_b = unsafe {
+        un_poll_oneoff(st, mem.as_mut_ptr(), mem.len(), sub_off as u32, out_off as u32, 1, nev_off as u32)
+    };
+    let wid_b = watch_b.join().unwrap();
+    assert_eq!(rc_b, 0);
+    assert_eq!(ctx.ticks.load(Ordering::SeqCst), 2, "equal deadline must run tick (fired=0)");
+    assert_eq!(u32::from_le_bytes(mem[nev_off..nev_off + 4].try_into().unwrap()), 1);
+    if wid_b != 0 {
+        let mut w = UnWaitRecord::default();
+        if unsafe { un_wait_watched(st, wid_b, &mut w) } == 1 {
+            assert_eq!(w.cause, UN_WAKE_DEADLINE);
+        }
+    }
+
+    // (c) Fast path: 0-timeout already-expired clock poll with an already-due host timer:
+    // tick runs BEFORE fast-path return and drain_cb folds IRQ.
+    let drains_before = ctx.drains.load(Ordering::SeqCst);
+    *ctx.next_ns.lock().unwrap() = 1; // already due
+    ctx.return_fired.store(true, Ordering::SeqCst);
+    mem[sub_off + 24..sub_off + 32].copy_from_slice(&0u64.to_le_bytes()); // 0 ns relative
+    mem[sub_off + 40..sub_off + 42].copy_from_slice(&0u16.to_le_bytes()); // relative
+    let rc_c = unsafe {
+        un_poll_oneoff(st, mem.as_mut_ptr(), mem.len(), sub_off as u32, out_off as u32, 1, nev_off as u32)
+    };
+    assert_eq!(rc_c, 0);
+    assert_eq!(ctx.ticks.load(Ordering::SeqCst), 3, "fast-path expired clock must not starve due host timer");
+    assert_eq!(ctx.drains.load(Ordering::SeqCst), drains_before + 1, "fast-path tick must fold IRQ");
+    assert_eq!(u32::from_le_bytes(mem[nev_off..nev_off + 4].try_into().unwrap()), 1);
+
+    unsafe { un_wait_free(st) };
+}
+
+#[test]
+fn close_with_zero_credit_tx_then_peer_shut_rcv_sends_shutdown_and_times_out() {
+    let v = make_vsock(0);
+    // Peer advertises 0 buf_alloc so TX queues in host ring and triggers OP_CREDIT_REQUEST.
+    let (c, local_port) = connect_pair(v.0, 1022, 0);
+
+    let mut queued = 0usize;
+    let rc = unsafe { un_vsock_write_all_deadline(c.0, b"hello".as_ptr(), 5, u64::MAX, &mut queued) };
+    assert_eq!(rc, UN_VSOCK_OK);
+    assert_eq!(queued, 5);
+    let (h_cr, _) = guest_recv(v.0).expect("OP_CREDIT_REQUEST on zero credit");
+    assert_eq!(h_cr.op, UN_VSOCK_OP_CREDIT_REQUEST);
+
+    // Host calls close while TX is still queued -> defers OP_SHUTDOWN (close_wanted = 1).
+    unsafe { un_vsock_close(c.0) };
+    assert!(guest_recv(v.0).is_none(), "OP_SHUTDOWN must wait while zero-credit TX is queued");
+    assert_eq!(unsafe { un_vsock_stats(v.0).open }, 1);
+
+    // Guest sends SHUT_RCV only -> host discards TX, sends OP_SHUTDOWN(3), and arms 8 s close deadline.
+    let shut_rcv = Header {
+        src_cid: UN_VSOCK_GUEST_CID,
+        dst_cid: UN_VSOCK_HOST_CID,
+        src_port: 1022,
+        dst_port: local_port,
+        len: 0,
+        type_: UN_VSOCK_TYPE_STREAM,
+        op: UN_VSOCK_OP_SHUTDOWN,
+        flags: UN_VSOCK_SHUT_RCV,
+        buf_alloc: 0,
+        fwd_cnt: 0,
+    };
+    let (send_rc, raised) = guest_send_with_raised(v.0, shut_rcv, &[]);
+    assert_eq!(send_rc, 0);
+    assert_eq!(raised, 1);
+    let (h_sh, _) = guest_recv(v.0).expect("OP_SHUTDOWN(3) after peer SHUT_RCV");
+    assert_eq!(h_sh.op, UN_VSOCK_OP_SHUTDOWN);
+    assert_eq!(h_sh.flags, UN_VSOCK_SHUT_RCV | UN_VSOCK_SHUT_SEND);
+
+    // Silent peer: tick at the armed close deadline -> OP_RST and conn removed from table.
+    let close_dl = unsafe { un_vsock_next_timer_ns(v.0) };
+    assert_ne!(close_dl, u64::MAX, "close deadline must be armed");
+    assert_eq!(unsafe { un_vsock_tick(v.0, close_dl) }, 1);
+    let (h_rst, _) = guest_recv(v.0).expect("OP_RST after close timeout");
+    assert_eq!(h_rst.op, UN_VSOCK_OP_RST);
+    assert_eq!(unsafe { un_vsock_stats(v.0).open }, 0, "conn must be removed from table");
+}
